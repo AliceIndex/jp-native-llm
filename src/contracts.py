@@ -45,6 +45,7 @@ class ModelInputBatch:
     clause_span_ids: torch.Tensor  # shape: (B, L), dtype: torch.int32
     raw_char_counts: List[int]     # 長さ B のリスト（BPC計算用の元テキスト文字数）
     tokens_str: Optional[List[List[str]]] = None  # デバッグ・アテンション可視化用の表層文字列
+    subj_targets: Optional[torch.Tensor] = None   # shape: (B, L), dtype: torch.int64, <SUBJ> 復元教師ラベル
 
     def __post_init__(self) -> None:
         if not isinstance(self.input_ids, torch.Tensor):
@@ -86,6 +87,11 @@ class ModelInputBatch:
                         f"tokens_str[{idx}] sequence length mismatch: expected {seq_len}, got {len(row)}"
                     )
 
+        if self.subj_targets is not None:
+            _validate_tensor(
+                self.subj_targets, "subj_targets", (batch_size, seq_len), (torch.int64,), device
+            )
+
 
 @dataclass
 class ModelOutput:
@@ -95,6 +101,7 @@ class ModelOutput:
 
     logits: torch.Tensor           # shape: (B, L, vocab_size), dtype: float32 or bfloat16
     hidden_states: torch.Tensor    # shape: (B, L, hidden_size), 最終層正規化後の隠れ状態
+    subj_logits: Optional[torch.Tensor] = None  # shape: (B, L, vocab_size), <SUBJ> 主語予測ロジット
     attn_weights: Optional[Dict[str, torch.Tensor]] = None
     # attn_weights を返す場合のキーは "V_fact", "V_social", "V_modality" とし、
     # 各テンソルの shape は (B, L, L)（ヘッド平均済み）とする。
@@ -139,6 +146,15 @@ class ModelOutput:
         if self.hidden_states.device != device:
             raise ValueError(
                 f"hidden_states device mismatch: expected {device}, got {self.hidden_states.device}"
+            )
+
+        if self.subj_logits is not None:
+            _validate_tensor(
+                self.subj_logits,
+                "subj_logits",
+                self.logits.shape,
+                (torch.float32, torch.bfloat16),
+                device,
             )
 
         if self.attn_weights is not None:

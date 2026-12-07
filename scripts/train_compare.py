@@ -8,7 +8,7 @@ import random
 import time
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
-from datasets import load_dataset
+from datasets import interleave_datasets, load_dataset
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
@@ -42,30 +42,162 @@ def load_config(path: str) -> Dict[str, Any]:
     return yaml.safe_load(Path(path).read_text(encoding="utf-8"))
 
 
+FALLBACK_DATASETS: List[Dict[str, Any]] = [
+    {
+        "name": "izumi-lab/wikipedia-ja-20230720",
+        "split": "train",
+        "text_column": "text",
+        "prob": 1.0,
+    },
+    {
+        "name": "globis-university/aozorabunko-clean",
+        "split": "train",
+        "text_column": "text",
+        "prob": 1.0,
+    },
+]
+
+
+def _resolve_dataset_entries(ds_cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Resolve `data.datasets` list or legacy single-dataset config into a uniform list."""
+    if "datasets" in ds_cfg and ds_cfg["datasets"]:
+        entries: List[Dict[str, Any]] = []
+        raw_list = ds_cfg["datasets"]
+        default_prob = 1.0 / len(raw_list)
+        for item in raw_list:
+            name = item.get("name") or item.get("dataset_name")
+            if not name:
+                raise ValueError(f"Dataset entry missing 'name': {item}")
+            entries.append(
+                {
+                    "name": str(name),
+                    "split": str(item.get("split", "train")),
+                    "text_column": str(item.get("text_column", "text")),
+                    "prob": float(item.get("prob", default_prob)),
+                }
+            )
+        return entries
+
+    single_name = ds_cfg.get("dataset_name") or ds_cfg.get("name")
+    if not single_name:
+        raise ValueError("Config must specify either 'data.datasets' or 'dataset.name' / 'dataset_name'.")
+    return [
+        {
+            "name": str(single_name),
+            "split": str(ds_cfg.get("split", "train")),
+            "text_column": str(ds_cfg.get("text_column", "text")),
+            "prob": 1.0,
+        }
+    ]
+
+
+def _load_and_normalize_stream(entry: Dict[str, Any]) -> Any:
+    """Load a streaming HF dataset, validate its text column, and normalize schema to 'text'."""
+    name = entry["name"]
+    split = entry["split"]
+    text_col = entry["text_column"]
+
+    ds = load_dataset(name, split=split, streaming=True)
+    col_names = getattr(ds, "column_names", None)
+    if col_names is not None and text_col not in col_names:
+        raise KeyError(f"Column '{text_col}' not found in '{name}' (available: {list(col_names)})")
+
+    # Peek first row to verify stream readability and column presence when column_names is None
+    first_row = next(iter(ds))
+    if not isinstance(first_row, dict) or text_col not in first_row:
+        avail = list(first_row.keys()) if isinstance(first_row, dict) else type(first_row)
+        raise KeyError(f"Column '{text_col}' not found in '{name}' (available: {avail})")
+
+    if hasattr(ds, "select_columns"):
+        ds = ds.select_columns([text_col])
+        if text_col != "text" and hasattr(ds, "rename_column"):
+            ds = ds.rename_column(text_col, "text")
+    elif text_col != "text" and hasattr(ds, "map"):
+        ds = ds.map(lambda row, col=text_col: {"text": row.get(col) or ""})
+
+    return ds
+
+
+def build_interleaved_stream(cfg: Dict[str, Any]) -> Any:
+    """Build an interleaved streaming dataset from config, with automatic fallback."""
+    ds_cfg = cfg.get("data") or cfg.get("dataset")
+    if not ds_cfg:
+        raise KeyError("Config must contain 'data' or 'dataset' section.")
+
+    entries = _resolve_dataset_entries(ds_cfg)
+    seed = int(cfg.get("seed", 42))
+
+    loaded_streams: List[Any] = []
+    loaded_probs: List[float] = []
+    for entry in entries:
+        try:
+            stream = _load_and_normalize_stream(entry)
+            loaded_streams.append(stream)
+            loaded_probs.append(max(float(entry["prob"]), 0.0))
+        except Exception as exc:
+            print(f"[dataset] Warning: failed to load '{entry['name']}' ({exc}); skipping.")
+
+    if not loaded_streams:
+        print("[dataset] Warning: all configured datasets failed; attempting public Japanese fallbacks.")
+        for fb in FALLBACK_DATASETS:
+            try:
+                stream = _load_and_normalize_stream(fb)
+                loaded_streams.append(stream)
+                loaded_probs.append(float(fb["prob"]))
+                print(f"[dataset] Fallback loaded: '{fb['name']}'")
+                break
+            except Exception as exc:
+                print(f"[dataset] Warning: fallback '{fb['name']}' failed ({exc}).")
+
+    if not loaded_streams:
+        raise RuntimeError("Failed to load any configured or fallback Japanese dataset.")
+
+    if len(loaded_streams) == 1:
+        return loaded_streams[0]
+
+    total_prob = sum(loaded_probs)
+    if total_prob <= 0:
+        probs = [1.0 / len(loaded_streams)] * len(loaded_streams)
+    else:
+        probs = [p / total_prob for p in loaded_probs]
+
+    return interleave_datasets(
+        loaded_streams,
+        probabilities=probs,
+        seed=seed,
+        stopping_strategy="all_exhausted",
+    )
+
+
 def stream_texts(cfg: Dict[str, Any]) -> Tuple[List[str], Iterable[str]]:
-    ds_cfg = cfg["dataset"]
-    ds = load_dataset(ds_cfg["name"], split=ds_cfg["split"], streaming=True)
-    text_col = ds_cfg["text_column"]
-    max_chars = int(ds_cfg["max_chars_per_doc"])
-    val_count = int(ds_cfg["val_samples"])
-    skip_count = int(ds_cfg["skip_train_samples"])
+    ds_cfg = cfg.get("data") or cfg.get("dataset")
+    if not ds_cfg:
+        raise KeyError("Config must contain 'data' or 'dataset' section.")
+
+    ds = build_interleaved_stream(cfg)
+    max_chars = int(ds_cfg.get("max_chars_per_doc", 1200))
+    val_count = int(ds_cfg.get("val_samples", 64))
+    skip_count = int(ds_cfg.get("skip_train_samples", 200))
 
     val_texts: List[str] = []
     iterator = iter(ds)
     while len(val_texts) < val_count:
-        row = next(iterator)
-        txt = (row.get(text_col) or "").strip()
+        row = next(iterator, None)
+        if row is None:
+            break
+        txt = (row.get("text") or "").strip()
         if len(txt) >= 80:
             val_texts.append(txt[:max_chars])
 
     skipped = 0
     while skipped < skip_count:
-        next(iterator)
+        if next(iterator, None) is None:
+            break
         skipped += 1
 
     def _train_gen() -> Iterable[str]:
         for row in iterator:
-            txt = (row.get(text_col) or "").strip()
+            txt = (row.get("text") or "").strip()
             if len(txt) >= 80:
                 yield txt[:max_chars]
 
@@ -227,7 +359,7 @@ def train_model(
             lambda_ortho=float(loss_cfg["lambda_ortho"]),
             lambda_subj=float(loss_cfg["lambda_subj"]),
         ).to(device)
-        params = list(model.parameters()) + list(criterion.subj_predictor.parameters())
+        params = list(model.parameters())
     else:
         hf_tok = AutoTokenizer.from_pretrained(cfg["tokenizer"]["pretrained_name"])
         if hf_tok.pad_token is None:
@@ -256,6 +388,7 @@ def train_model(
     for step in range(1, max_steps + 1):
         optimizer.zero_grad(set_to_none=True)
         step_loss = 0.0
+        step_loss_subj = 0.0
 
         for _ in range(accum_steps):
             batch_texts = [next(train_iter) for _ in range(micro_bs)]
@@ -265,10 +398,19 @@ def train_model(
                 enabled=(device.type == "cuda"),
             ):
                 if mode_name == "proposed":
-                    batch = tokenizer.batch_encode(batch_texts, max_len=max_seq_len, device=device)
+                    batch = tokenizer.batch_encode(
+                        batch_texts, max_len=max_seq_len, device=device, is_training=True
+                    )
                     out = model(batch)
-                    loss_dict = criterion(out.logits, out.hidden_states, batch.input_ids)
+                    loss_dict = criterion(
+                        out.logits,
+                        out.hidden_states,
+                        batch.input_ids,
+                        subj_target_ids=batch.subj_targets,
+                        subj_logits=out.subj_logits,
+                    )
                     loss = loss_dict["loss"] / accum_steps
+                    step_loss_subj += float(loss_dict["loss_subj"].item()) / accum_steps
                 else:
                     enc = hf_tok(
                         batch_texts,
@@ -316,8 +458,9 @@ def train_model(
                 "elapsed_sec": round(elapsed, 2),
             }
             metrics.append(row)
+            extra = f" loss_subj={step_loss_subj:.4f}" if mode_name == "proposed" else ""
             print(
-                f"[{mode_name}] step={step} train_loss={step_loss:.4f} "
+                f"[{mode_name}] step={step} train_loss={step_loss:.4f}{extra} "
                 f"val_loss={val_loss:.4f} val_bpc={val_bpc:.4f} elapsed={elapsed:.1f}s"
             )
 

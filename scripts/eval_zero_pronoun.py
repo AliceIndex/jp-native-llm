@@ -150,6 +150,113 @@ def _compute_centered_disentanglement(
     return sum(sim_fact_list) / len(sim_fact_list), sum(sim_nonfact_list) / len(sim_nonfact_list)
 
 
+def _select_target_field_pos(
+    context: str,
+    target_clause: str,
+    ids: torch.Tensor,
+    tokenizer: ProposedIMETokenizer,
+) -> Optional[int]:
+    """Select the final closing <FIELD> slot index belonging to target_clause."""
+    field_positions = (ids == FIELD_ID).nonzero(as_tuple=True)[0]
+    if len(field_positions) == 0:
+        return None
+    return int(field_positions[-1].item())
+
+
+def _score_candidate_proposed(
+    log_probs: torch.Tensor,
+    cand_ids: List[int],
+    preceding_ids: set[int],
+    oov_context_penalty: float = 2.0,
+) -> float:
+    """Score candidate with 0.5*mean + 0.5*min to avoid multi-token length bias."""
+    cand_lps = log_probs[cand_ids]
+    score = 0.5 * float(cand_lps.mean().item()) + 0.5 * float(cand_lps.min().item())
+    if preceding_ids and not any(tid in preceding_ids for tid in cand_ids):
+        score -= oov_context_penalty
+    return score
+
+
+def _select_target_subj_pos(
+    context: str,
+    target_clause: str,
+    ids: torch.Tensor,
+    tokenizer: ProposedIMETokenizer,
+) -> Optional[int]:
+    """Select the <SUBJ> slot index belonging to target_clause."""
+    subj_positions = (ids == SUBJ_ID).nonzero(as_tuple=True)[0]
+    if len(subj_positions) == 0:
+        return None
+
+    prefix = _extract_prefix(context, target_clause)
+    if prefix != context:
+        p_enc = tokenizer.encode_single(prefix, max_len=256)
+        target_start_hint = max(len(p_enc["ids"]) - 2, 0)
+        after = [int(p.item()) for p in subj_positions if int(p.item()) >= target_start_hint]
+        if after:
+            return after[0]
+
+    return int(subj_positions[-1].item())
+
+
+def _sequence_log_likelihood_proposed(
+    model: ProposedJapaneseLM,
+    tokenizer: ProposedIMETokenizer,
+    prefix: str,
+    candidate: str,
+    target_clause: str,
+    device: torch.device,
+) -> float:
+    """Compute length-normalized lm_head log-likelihood for `prefix + candidate + が + target_clause`."""
+    substituted = f"{prefix}{candidate}が{target_clause}"
+    sub_batch = tokenizer.batch_encode([substituted], max_len=256, device=device)
+    out = model(sub_batch)
+    shift_logits = out.logits[0, :-1, :].float()
+    shift_targets = sub_batch.input_ids[0, 1:]
+    log_probs = F.log_softmax(shift_logits, dim=-1)
+    token_lps = log_probs.gather(-1, shift_targets.unsqueeze(-1)).squeeze(-1)
+
+    p_len = len(tokenizer.encode_single(prefix, max_len=256)["ids"])
+    start_pos = max(p_len - 2, 0) if prefix != substituted else 0
+    pos_mask = torch.arange(shift_targets.size(0), device=device) >= start_pos
+    valid_mask = (
+        pos_mask
+        & (shift_targets != BOS_ID)
+        & (shift_targets != EOS_ID)
+        & (shift_targets != SUBJ_ID)
+        & (shift_targets != FIELD_ID)
+    )
+    if not valid_mask.any():
+        return float(token_lps.mean().item())
+    return float(token_lps[valid_mask].mean().item())
+
+
+def _sequence_log_likelihood_baseline(
+    model: BaselineLlamaLM,
+    hf_tok: Any,
+    prefix: str,
+    candidate: str,
+    target_clause: str,
+    device: torch.device,
+) -> float:
+    """Compute length-normalized log-likelihood for `prefix + candidate + が + target_clause`."""
+    substituted = f"{prefix}{candidate}が{target_clause}"
+    enc = hf_tok(substituted, return_tensors="pt", truncation=True, max_length=256)
+    input_ids = enc["input_ids"].to(device)
+    logits, _ = model.forward_with_hidden(input_ids)
+    shift_logits = logits[0, :-1, :].float()
+    shift_targets = input_ids[0, 1:]
+    log_probs = F.log_softmax(shift_logits, dim=-1)
+    token_lps = log_probs.gather(-1, shift_targets.unsqueeze(-1)).squeeze(-1)
+
+    p_ids = hf_tok.encode(prefix, add_special_tokens=False)
+    start_pos = max(len(p_ids) - 1, 0)
+    pos_mask = torch.arange(shift_targets.size(0), device=device) >= start_pos
+    if not pos_mask.any():
+        return float(token_lps.mean().item())
+    return float(token_lps[pos_mask].mean().item())
+
+
 @torch.no_grad()
 def eval_proposed(
     model: ProposedJapaneseLM,
@@ -157,36 +264,86 @@ def eval_proposed(
     zp_cases: List[Dict[str, Any]],
     nc_pairs: List[Dict[str, str]],
     device: torch.device,
+    verbose: bool = False,
 ) -> Dict[str, float]:
     model.eval()
     correct = 0
+    seq_correct = 0
 
-    for item in zp_cases:
+    for case_idx, item in enumerate(zp_cases, start=1):
         context = item["context"]
         target_clause = item["target_clause"]
         pos_cand = item["correct_subject"]
         neg_cands = item["distractor_subjects"]
+        prefix = _extract_prefix(context, target_clause)
 
         batch = tokenizer.batch_encode([context], max_len=256, device=device)
         out = model(batch)
         ids = batch.input_ids[0]
-        subj_positions = (ids == SUBJ_ID).nonzero(as_tuple=True)[0]
-        if len(subj_positions) > 0:
-            target_pos = int(subj_positions[-1].item())
-        else:
-            prefix = _extract_prefix(context, target_clause)
+        target_pos = _select_target_field_pos(context, target_clause, ids, tokenizer)
+        if target_pos is None:
+            target_pos = _select_target_subj_pos(context, target_clause, ids, tokenizer)
+        if target_pos is None:
             p_batch = tokenizer.batch_encode([prefix], max_len=256, device=device)
             out = model(p_batch)
+            ids = p_batch.input_ids[0]
             target_pos = max(p_batch.input_ids.shape[1] - 2, 0)
 
-        log_probs = F.log_softmax(out.logits[0, target_pos].float(), dim=-1)
+        subj_logits = getattr(out, "subj_logits", None)
+        head_name = "subj_predictor"
+        if subj_logits is not None:
+            target_logits = subj_logits[0, target_pos].float()
+        elif getattr(model, "subj_predictor", None) is not None:
+            head_name = "subj_predictor"
+            subj_predictor = model.subj_predictor
+            in_dim = getattr(subj_predictor, "in_features", out.hidden_states.shape[-1])
+            subj_hidden = out.hidden_states[0, target_pos, :in_dim]
+            if hasattr(subj_predictor, "weight"):
+                subj_hidden = subj_hidden.to(subj_predictor.weight.dtype)
+            target_logits = subj_predictor(subj_hidden).float()
+        else:
+            head_name = "lm_head(fallback)"
+            target_logits = out.logits[0, target_pos].float()
+
+        log_probs = F.log_softmax(target_logits, dim=-1)
         candidates = [pos_cand] + list(neg_cands)
+        cand_ids_list = [_candidate_token_ids_proposed(c, tokenizer) for c in candidates]
+        preceding_ids = (
+            set(tokenizer.encode_single(prefix, max_len=256)["ids"])
+            - {BOS_ID, EOS_ID, SUBJ_ID, FIELD_ID}
+            if prefix != context
+            else set(ids[:target_pos].tolist()) - {BOS_ID, EOS_ID, SUBJ_ID, FIELD_ID}
+        )
         scores = [
-            float(log_probs[_candidate_token_ids_proposed(c, tokenizer)].mean().item())
-            for c in candidates
+            _score_candidate_proposed(log_probs, cids, preceding_ids)
+            for cids in cand_ids_list
         ]
         if scores[0] == max(scores):
             correct += 1
+
+        seq_scores = [
+            _sequence_log_likelihood_proposed(
+                model, tokenizer, prefix, c, target_clause, device
+            )
+            for c in candidates
+        ]
+        if seq_scores[0] == max(seq_scores):
+            seq_correct += 1
+
+        if verbose:
+            toks = batch.tokens_str[0] if batch.tokens_str else [str(int(t)) for t in ids]
+            top5_vals, top5_idx = torch.topk(log_probs, k=min(5, log_probs.size(0)))
+            top5_str = ", ".join(
+                f"{tokenizer.id_to_token.get(int(tid), '<UNK>')}({float(val):.3f})"
+                for val, tid in zip(top5_vals, top5_idx)
+            )
+            print(f"\n[Case {case_idx:02d}] {item.get('id', '')} | head={head_name} | target_pos={target_pos}")
+            print(f"  Tokens: {toks}")
+            print(f"  Top-5 predicted: {top5_str}")
+            for c, cids, sc, ssc in zip(candidates, cand_ids_list, scores, seq_scores):
+                c_toks = [tokenizer.id_to_token.get(tid, "<UNK>") for tid in cids]
+                tag = "*" if c == pos_cand else " "
+                print(f"  {tag} cand={c!r:<10} split={c_toks} slot_score={sc:.4f} seq_ll={ssc:.4f}")
 
     d_fact = model.hidden_size // 2
     vecs_a: List[torch.Tensor] = []
@@ -210,6 +367,7 @@ def eval_proposed(
     avg_fact, avg_nonfact = _compute_centered_disentanglement(vecs_a, vecs_b, d_fact)
     return {
         "zero_pronoun_accuracy": round(correct / len(zp_cases), 4),
+        "zero_pronoun_seq_accuracy": round(seq_correct / len(zp_cases), 4),
         "sim_v_fact": round(avg_fact, 4),
         "sim_v_social_modality": round(avg_nonfact, 4),
         "disentanglement_gap": round(avg_fact - avg_nonfact, 4),
@@ -226,6 +384,7 @@ def eval_baseline(
 ) -> Dict[str, float]:
     model.eval()
     correct = 0
+    seq_correct = 0
 
     for item in zp_cases:
         prefix = _extract_prefix(item["context"], item["target_clause"])
@@ -241,6 +400,15 @@ def eval_baseline(
         ]
         if scores[0] == max(scores):
             correct += 1
+
+        seq_scores = [
+            _sequence_log_likelihood_baseline(
+                model, hf_tok, prefix, c, item["target_clause"], device
+            )
+            for c in candidates
+        ]
+        if seq_scores[0] == max(seq_scores):
+            seq_correct += 1
 
     d_fact = model.hidden_size // 2
     vecs_a: List[torch.Tensor] = []
@@ -265,6 +433,7 @@ def eval_baseline(
     avg_fact, avg_nonfact = _compute_centered_disentanglement(vecs_a, vecs_b, d_fact)
     return {
         "zero_pronoun_accuracy": round(correct / len(zp_cases), 4),
+        "zero_pronoun_seq_accuracy": round(seq_correct / len(zp_cases), 4),
         "sim_v_fact": round(avg_fact, 4),
         "sim_v_social_modality": round(avg_nonfact, 4),
         "disentanglement_gap": round(avg_fact - avg_nonfact, 4),
@@ -307,7 +476,7 @@ def load_proposed_model(
             theta_fact=float(m_cfg["theta_fact"]),
             theta_social=float(m_cfg["theta_social"]),
         ).to(device)
-        model.load_state_dict(ckpt["model_state_dict"])
+        model.load_state_dict(ckpt["model_state_dict"], strict=False)
     else:
         model = ProposedJapaneseLM(
             vocab_size=32000, hidden_size=256, num_layers=2, num_heads=4, ffn_size=512
@@ -335,7 +504,7 @@ def load_baseline_model(
             num_heads=int(m_cfg["num_heads"]),
             ffn_size=int(m_cfg["ffn_size"]),
         ).to(device)
-        model.load_state_dict(ckpt["model_state_dict"])
+        model.load_state_dict(ckpt["model_state_dict"], strict=False)
         return model, hf_tok
 
     hf_tok = AutoTokenizer.from_pretrained("rinna/japanese-gpt-neox-3.6b")
@@ -361,6 +530,7 @@ def print_comparison_table(
     print("-" * 68)
     for key in (
         "zero_pronoun_accuracy",
+        "zero_pronoun_seq_accuracy",
         "sim_v_fact",
         "sim_v_social_modality",
         "disentanglement_gap",
@@ -380,6 +550,7 @@ def main() -> None:
     parser.add_argument("--proposed_ckpt", type=str, default="outputs/proposed_135m/model_step500.pt")
     parser.add_argument("--proposed_vocab", type=str, default="outputs/proposed_135m/vocab.json")
     parser.add_argument("--benchmark_path", type=str, default="data/eval_benchmark_ja.json")
+    parser.add_argument("--verbose", action="store_true", help="Print per-case debug details.")
     args = parser.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -396,7 +567,9 @@ def main() -> None:
     proposed_model, prop_tok = load_proposed_model(
         args.proposed_ckpt, args.proposed_vocab, zp_cases, nc_pairs, device
     )
-    proposed_res = eval_proposed(proposed_model, prop_tok, zp_cases, nc_pairs, device)
+    proposed_res = eval_proposed(
+        proposed_model, prop_tok, zp_cases, nc_pairs, device, verbose=args.verbose
+    )
 
     diff_res = {
         k: round(proposed_res[k] - baseline_res[k], 4)

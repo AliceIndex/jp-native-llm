@@ -2,7 +2,8 @@
 
 import json
 from pathlib import Path
-from typing import Any, Dict, List, Union
+import random
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 from sudachipy import Dictionary, SplitMode
 import torch
@@ -11,6 +12,7 @@ from src.constants import (
     BOS_ID,
     EOS_ID,
     FIELD_ID,
+    IGNORE_INDEX,
     PAD_ID,
     RESERVED_OFFSET,
     ROLE_BOUNDARY,
@@ -134,8 +136,75 @@ class ProposedIMETokenizer:
             pieces.append(self.id_to_token.get(tid, SPECIAL_TOKEN_STRINGS[UNK_ID]))
         return "".join(pieces)
 
-    def encode_single(self, text: str, max_len: int = 512) -> Dict[str, Any]:
-        """Encode a single text into aligned id, role, phrase, clause, and token lists."""
+    def _resolve_sub_tokens(self, surface: str) -> List[str]:
+        """Resolve a morpheme surface into vocabulary tokens with 1-char OOV fallback."""
+        if surface in self.token_to_id:
+            return [surface]
+        if not self.freeze_vocab and self._next_id < self.max_vocab_size:
+            if len(surface) >= 2:
+                for ch in surface:
+                    self._get_or_add_token_id(ch)
+            return [surface]
+        if len(surface) >= 2:
+            return list(surface)
+        return [surface]
+
+    def _plan_subject_drops(
+        self, morphemes: List[Any], subject_drop_prob: float
+    ) -> Dict[int, Tuple[int, int]]:
+        """Select explicit noun + subject-particle spans to drop into <SUBJ> slots."""
+        drops: Dict[int, Tuple[int, int]] = {}
+        n = len(morphemes)
+        i = 0
+        while i < n:
+            m = morphemes[i]
+            surface = m.surface()
+            if not surface or surface.strip() == "":
+                i += 1
+                continue
+            pos0 = m.part_of_speech()[0] if len(m.part_of_speech()) > 0 else ""
+            role, _ = classify_morpheme(m)
+            if pos0 in {"名詞", "代名詞"} and (role & ROLE_CONTENT):
+                start_i = i
+                j = i + 1
+                while j < n:
+                    mj = morphemes[j]
+                    sj = mj.surface()
+                    if not sj or sj.strip() == "":
+                        j += 1
+                        continue
+                    p0j = mj.part_of_speech()[0] if len(mj.part_of_speech()) > 0 else ""
+                    rj, _ = classify_morpheme(mj)
+                    if p0j in {"名詞", "代名詞"} and (rj & ROLE_CONTENT):
+                        j += 1
+                        continue
+                    break
+                if j < n:
+                    mp = morphemes[j]
+                    sp = mp.surface()
+                    p0p = mp.part_of_speech()[0] if len(mp.part_of_speech()) > 0 else ""
+                    if p0p == "助詞" and sp in {"は", "が"}:
+                        if random.random() < subject_drop_prob:
+                            head_surface = morphemes[start_i].surface()
+                            sub_toks = self._resolve_sub_tokens(head_surface)
+                            target_tid = self._get_or_add_token_id(sub_toks[0])
+                            if target_tid != UNK_ID:
+                                drops[start_i] = (j, target_tid)
+                        i = j + 1
+                        continue
+                i = j
+            else:
+                i += 1
+        return drops
+
+    def encode_single(
+        self,
+        text: str,
+        max_len: int = 512,
+        is_training: bool = False,
+        subject_drop_prob: float = 0.5,
+    ) -> Dict[str, Any]:
+        """Encode a single text into aligned id, role, phrase, clause, token, and subj_target lists."""
         if max_len < 3:
             raise ValueError(f"max_len must be >= 3 to fit <BOS> and <EOS>, got {max_len}")
 
@@ -144,19 +213,44 @@ class ProposedIMETokenizer:
         phrases: List[int] = [0]
         clauses: List[int] = [0]
         tokens: List[str] = [SPECIAL_TOKEN_STRINGS[BOS_ID]]
+        subj_targets: List[int] = [IGNORE_INDEX]
 
         phrase_id = 1
         clause_id = 1
         pending_subj_check = True
         clause_has_subject = False
+        clause_has_predicate = False
+        pending_field_subj_target = IGNORE_INDEX
         raw_char_count = 0
         conj_end_idx = -1
 
         morphemes = list(self._tokenizer.tokenize(text, self._sudachi_mode))
+        dropped_spans = (
+            self._plan_subject_drops(morphemes, subject_drop_prob) if is_training else {}
+        )
+        drop_until_idx = -1
 
         for idx, m in enumerate(morphemes):
+            if idx <= drop_until_idx:
+                continue
             if len(ids) >= max_len - 2:
                 break
+
+            if idx in dropped_spans:
+                particle_idx, target_tid = dropped_spans[idx]
+                ids.append(SUBJ_ID)
+                roles.append(ROLE_SUBJ_SLOT)
+                phrases.append(phrase_id)
+                clauses.append(clause_id)
+                tokens.append(SPECIAL_TOKEN_STRINGS[SUBJ_ID])
+                subj_targets.append(IGNORE_INDEX)
+                pending_field_subj_target = target_tid
+                phrase_id += 1
+                pending_subj_check = False
+                clause_has_subject = True
+                clause_has_predicate = False
+                drop_until_idx = particle_idx
+                continue
 
             surface = m.surface()
             if not surface or surface.strip() == "":
@@ -164,6 +258,7 @@ class ProposedIMETokenizer:
 
             pos = m.part_of_speech()
             pos0 = pos[0] if len(pos) > 0 else ""
+            pos1 = pos[1] if len(pos) > 1 else ""
             role, is_independent = classify_morpheme(m)
 
             if idx >= conj_end_idx:
@@ -184,6 +279,7 @@ class ProposedIMETokenizer:
                     phrases.append(phrase_id)
                     clauses.append(clause_id)
                     tokens.append(SPECIAL_TOKEN_STRINGS[SUBJ_ID])
+                    subj_targets.append(IGNORE_INDEX)
                     phrase_id += 1
                 pending_subj_check = False
 
@@ -197,21 +293,11 @@ class ProposedIMETokenizer:
                 if roles[-1] & ROLE_CONTENT:
                     roles[-1] |= ROLE_SUBJ_SLOT
                 clause_has_subject = True
+            elif pos0 == "動詞":
+                clause_has_predicate = True
 
             # Step D: Append morpheme token (with 1-char fallback for OOV multi-char tokens)
-            if surface in self.token_to_id:
-                sub_tokens = [surface]
-            elif not self.freeze_vocab and self._next_id < self.max_vocab_size:
-                # Guarantee constituent characters are registered during warmup
-                if len(surface) >= 2:
-                    for ch in surface:
-                        self._get_or_add_token_id(ch)
-                sub_tokens = [surface]
-            elif len(surface) >= 2:
-                # Open-vocabulary 1-character fallback
-                sub_tokens = list(surface)
-            else:
-                sub_tokens = [surface]
+            sub_tokens = self._resolve_sub_tokens(surface)
 
             for tok_str in sub_tokens:
                 if len(ids) >= max_len - 1:
@@ -222,14 +308,17 @@ class ProposedIMETokenizer:
                 phrases.append(phrase_id)
                 clauses.append(clause_id)
                 tokens.append(tok_str)
+                subj_targets.append(IGNORE_INDEX)
                 raw_char_count += len(tok_str)
 
             # Step E: Update triggers for subsequent tokens
             if in_conjunction or pos0 == "接続詞" or surface in CONJUNCTION_TRIGGERS:
                 pending_subj_check = True
             elif surface in PHRASE_PAUSE_PUNCTUATION:
-                if not clause_has_subject:
+                if not clause_has_subject or clause_has_predicate:
                     pending_subj_check = True
+                    clause_has_subject = False
+                    clause_has_predicate = False
             elif surface in CLAUSE_END_PUNCTUATION:
                 if len(ids) < max_len - 1:
                     ids.append(FIELD_ID)
@@ -237,10 +326,13 @@ class ProposedIMETokenizer:
                     phrases.append(phrase_id)
                     clauses.append(clause_id)
                     tokens.append(SPECIAL_TOKEN_STRINGS[FIELD_ID])
+                    subj_targets.append(pending_field_subj_target)
+                pending_field_subj_target = IGNORE_INDEX
                 phrase_id += 1
                 clause_id += 1
                 pending_subj_check = True
                 clause_has_subject = False
+                clause_has_predicate = False
 
         # Termination
         ids.append(EOS_ID)
@@ -248,6 +340,7 @@ class ProposedIMETokenizer:
         phrases.append(phrase_id)
         clauses.append(clause_id)
         tokens.append(SPECIAL_TOKEN_STRINGS[EOS_ID])
+        subj_targets.append(IGNORE_INDEX)
         raw_char_count = max(raw_char_count, 1)
 
         return {
@@ -256,6 +349,7 @@ class ProposedIMETokenizer:
             "phrases": phrases,
             "clauses": clauses,
             "tokens": tokens,
+            "subj_targets": subj_targets,
             "raw_char_count": raw_char_count,
         }
 
@@ -264,12 +358,19 @@ class ProposedIMETokenizer:
         texts: List[str],
         max_len: int = 512,
         device: Union[torch.device, str] = "cpu",
+        is_training: bool = False,
+        subject_drop_prob: float = 0.5,
     ) -> ModelInputBatch:
         """Encode and pad a batch of texts into a validated ModelInputBatch."""
         if not texts:
             raise ValueError("texts must be a non-empty list")
 
-        encoded = [self.encode_single(t, max_len=max_len) for t in texts]
+        encoded = [
+            self.encode_single(
+                t, max_len=max_len, is_training=is_training, subject_drop_prob=subject_drop_prob
+            )
+            for t in texts
+        ]
         batch_max_len = max(len(item["ids"]) for item in encoded)
 
         batch_ids: List[List[int]] = []
@@ -277,6 +378,7 @@ class ProposedIMETokenizer:
         batch_phrases: List[List[int]] = []
         batch_clauses: List[List[int]] = []
         batch_tokens: List[List[str]] = []
+        batch_subj_targets: List[List[int]] = []
         raw_char_counts: List[int] = []
 
         pad_str = SPECIAL_TOKEN_STRINGS[PAD_ID]
@@ -287,9 +389,15 @@ class ProposedIMETokenizer:
             batch_phrases.append(item["phrases"] + [0] * pad_len)
             batch_clauses.append(item["clauses"] + [0] * pad_len)
             batch_tokens.append(item["tokens"] + [pad_str] * pad_len)
+            batch_subj_targets.append(item["subj_targets"] + [IGNORE_INDEX] * pad_len)
             raw_char_counts.append(item["raw_char_count"])
 
         target_device = torch.device(device)
+        subj_targets_tensor: Optional[torch.Tensor] = (
+            torch.tensor(batch_subj_targets, dtype=torch.int64, device=target_device)
+            if is_training
+            else None
+        )
         return ModelInputBatch(
             input_ids=torch.tensor(batch_ids, dtype=torch.int64, device=target_device),
             role_ids=torch.tensor(batch_roles, dtype=torch.uint8, device=target_device),
@@ -297,4 +405,5 @@ class ProposedIMETokenizer:
             clause_span_ids=torch.tensor(batch_clauses, dtype=torch.int32, device=target_device),
             raw_char_counts=raw_char_counts,
             tokens_str=batch_tokens,
+            subj_targets=subj_targets_tensor,
         )

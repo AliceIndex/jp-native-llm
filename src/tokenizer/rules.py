@@ -33,7 +33,7 @@ HONORIFIC_LEMMAS: Set[str] = {
 
 HONORIFIC_PREFIXES: Set[str] = {"ご", "お", "御"}
 
-SUBJECT_PARTICLES: Set[str] = {"は", "が", "も"}
+SUBJECT_PARTICLES: Set[str] = {"は", "が"}
 
 CONJUNCTION_TRIGGERS: Set[str] = {
     "したがって",
@@ -105,9 +105,9 @@ def classify_morpheme(morpheme: Any) -> Tuple[int, bool]:
 def has_explicit_subject_ahead(
     morphemes: Sequence[Any],
     start_idx: int,
-    lookahead: int = 8,
+    lookahead: int = 16,
 ) -> bool:
-    """Scan ahead up to `lookahead` morphemes to check for an explicit subject particle."""
+    """Scan ahead within the current clause to check for an explicit subject particle (は/が)."""
     end_idx = min(len(morphemes), start_idx + lookahead)
     for idx in range(start_idx, end_idx):
         m = morphemes[idx]
@@ -118,7 +118,7 @@ def has_explicit_subject_ahead(
 
         if pos0 == "補助記号":
             return False
-        if pos0 == "動詞" and pos1 == "一般":
+        if pos0 == "動詞":
             return False
         if pos0 == "助詞" and surface in SUBJECT_PARTICLES:
             return True

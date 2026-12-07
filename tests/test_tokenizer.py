@@ -5,6 +5,7 @@ import torch
 
 from src.constants import (
     FIELD_ID,
+    IGNORE_INDEX,
     ROLE_CONTENT,
     ROLE_HONORIFIC,
     ROLE_SUBJ_SLOT,
@@ -147,3 +148,41 @@ def test_oov_character_fallback() -> None:
         assert roles[start_idx + offset] & ROLE_CONTENT
     assert len(set(phrases[start_idx : start_idx + 5])) == 1
     assert enc["raw_char_count"] == len(text)
+
+
+def test_subject_drop_self_supervision() -> None:
+    tok = ProposedIMETokenizer(max_vocab_size=32000, split_mode="B", freeze_vocab=False)
+    text = "田中は昨日、図書館へ行った。"
+
+    # Warm up vocabulary so "田中" has a known token ID
+    eval_batch = tok.batch_encode([text], max_len=64, device="cpu", is_training=False)
+    assert eval_batch.subj_targets is None
+    assert SUBJ_ID not in eval_batch.input_ids[0].tolist()
+    tanaka_id = tok.token_to_id["田中"]
+
+    # Deterministic drop (subject_drop_prob=1.0) during training
+    train_batch = tok.batch_encode(
+        [text], max_len=64, device="cpu", is_training=True, subject_drop_prob=1.0
+    )
+    ids = train_batch.input_ids[0].tolist()
+    assert train_batch.subj_targets is not None
+    targets = train_batch.subj_targets[0].tolist()
+
+    assert SUBJ_ID in ids
+    assert FIELD_ID in ids
+    assert tanaka_id not in ids
+    field_pos = ids.index(FIELD_ID)
+    assert targets[field_pos] == tanaka_id
+    for pos, tgt in enumerate(targets):
+        if pos != field_pos:
+            assert tgt == IGNORE_INDEX
+
+    # Stochastic drop (default 0.5) produces both dropped and kept samples
+    dropped_count = 0
+    for _ in range(30):
+        enc = tok.encode_single(text, max_len=64, is_training=True, subject_drop_prob=0.5)
+        if SUBJ_ID in enc["ids"]:
+            dropped_count += 1
+            pos = enc["ids"].index(FIELD_ID)
+            assert enc["subj_targets"][pos] == tanaka_id
+    assert 0 < dropped_count < 30

@@ -1,11 +1,13 @@
 """Proposed Japanese-Native Transformer LM with 3-subspace partitioning."""
 
+import math
 from typing import Dict, Optional, Tuple
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
-from src.constants import PAD_ID
+from src.constants import BOS_ID, EOS_ID, FIELD_ID, PAD_ID, SUBJ_ID
 from src.contracts import ModelInputBatch, ModelOutput
 from src.model.attention import JapanesePartitionedAttention, build_partitioned_masks
 from src.model.layers import CrossSubspaceInteractionGate, RMSNorm, SwiGLUFFN
@@ -124,6 +126,12 @@ class ProposedJapaneseLM(nn.Module):
         self.final_norm = RMSNorm(hidden_size)
         self.lm_head = nn.Linear(hidden_size, vocab_size, bias=False)
         self.lm_head.weight = self.token_embed.weight
+        self.d_fact = int(hidden_size * fact_ratio)
+        self.d_social = int(hidden_size * social_ratio)
+        self.subj_query_proj = nn.Linear(2 * self.d_social, self.d_social, bias=False)
+        self.subj_key_proj = nn.Linear(self.d_social, self.d_social, bias=False)
+        self.subj_predictor = nn.Linear(self.d_social, vocab_size, bias=False)
+        self.pointer_scale = nn.Parameter(torch.tensor(1.0))
         self.apply(self._init_weights)
         for layer in self.layers:
             nn.init.zeros_(layer.interaction_gate.up_proj.weight)
@@ -172,8 +180,66 @@ class ProposedJapaneseLM(nn.Module):
 
         hidden_states = self.final_norm(x)
         logits = self.lm_head(hidden_states)
+        subj_logits = self._compute_subj_logits(hidden_states, batch)
         return ModelOutput(
             logits=logits,
             hidden_states=hidden_states,
+            subj_logits=subj_logits,
             attn_weights=last_attn_weights,
         )
+
+    def _compute_subj_logits(
+        self,
+        hidden_states: torch.Tensor,
+        batch: ModelInputBatch,
+    ) -> torch.Tensor:
+        """Compute V_social-only <FIELD>-><SUBJ> query logits with in-context pointer copy."""
+        bsz, seq_len, _ = hidden_states.shape
+        device = hidden_states.device
+        h_social = hidden_states[..., self.d_fact : self.d_fact + self.d_social]
+
+        subj_mask = batch.input_ids == SUBJ_ID
+        if subj_mask.any():
+            causal_tril = torch.tril(
+                torch.ones(seq_len, seq_len, dtype=torch.bool, device=device)
+            ).unsqueeze(0)
+            same_clause = (
+                batch.clause_span_ids.unsqueeze(2) == batch.clause_span_ids.unsqueeze(1)
+            )
+            clause_subj = same_clause & subj_mask.unsqueeze(1) & causal_tril
+            weights = clause_subj.to(h_social.dtype)
+            weights = weights / weights.sum(dim=-1, keepdim=True).clamp(min=1.0)
+            same_clause_subj_h = torch.bmm(weights, h_social)
+        else:
+            same_clause_subj_h = torch.zeros_like(h_social)
+
+        subj_query = self.subj_query_proj(torch.cat([h_social, same_clause_subj_h], dim=-1))
+        base_subj_logits = self.subj_predictor(subj_query)
+
+        subj_keys = self.subj_key_proj(h_social)
+        ptr_scores = torch.matmul(subj_query, subj_keys.transpose(-2, -1)) / math.sqrt(
+            max(self.d_social, 1)
+        )
+        strict_causal = torch.tril(
+            torch.ones(seq_len, seq_len, dtype=torch.bool, device=device), diagonal=-1
+        ).unsqueeze(0)
+        valid_key = (
+            (batch.input_ids != PAD_ID)
+            & (batch.input_ids != BOS_ID)
+            & (batch.input_ids != EOS_ID)
+            & (batch.input_ids != SUBJ_ID)
+            & (batch.input_ids != FIELD_ID)
+        ).unsqueeze(1)
+        ptr_mask = strict_causal & valid_key
+        has_valid_key = ptr_mask.any(dim=-1, keepdim=True)
+
+        safe_scores = ptr_scores.float().masked_fill(~ptr_mask, -1e4)
+        ptr_probs = F.softmax(safe_scores, dim=-1) * ptr_mask.to(torch.float32)
+        ptr_probs = ptr_probs * has_valid_key.to(torch.float32)
+
+        key_ids = batch.input_ids.unsqueeze(1).expand(bsz, seq_len, seq_len)
+        subj_logits = base_subj_logits.clone()
+        subj_logits.scatter_add_(
+            2, key_ids, (self.pointer_scale * ptr_probs).to(subj_logits.dtype)
+        )
+        return subj_logits

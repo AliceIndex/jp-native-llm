@@ -41,7 +41,7 @@ def test_end_to_end_training_step_proposed() -> None:
         lambda_ortho=0.05,
         lambda_subj=0.15,
     )
-    params = list(model.parameters()) + list(criterion.parameters())
+    params = list(model.parameters())
     optimizer = torch.optim.AdamW(params, lr=1e-2)
 
     losses = []
@@ -54,6 +54,7 @@ def test_end_to_end_training_step_proposed() -> None:
             out.hidden_states,
             batch.input_ids,
             subj_target_ids=subj_targets,
+            subj_logits=out.subj_logits,
         )
         loss = loss_dict["loss"]
         loss.backward()

@@ -1,9 +1,19 @@
 experiment_name: "proposed_japanese_135m"
 seed: 42
-dataset:
-  name: "izumi-lab/wikipedia-ja-20230720"
-  split: "train"
-  text_column: "text"
+data:
+  datasets:
+    - name: "izumi-lab/wikipedia-ja-20230720"
+      split: "train"
+      text_column: "text"
+      prob: 0.5
+    - name: "globis-university/aozorabunko-clean"
+      split: "train"
+      text_column: "text"
+      prob: 0.35
+    - name: "izumi-lab/wikinews-ja-20230728"
+      split: "train"
+      text_column: "text"
+      prob: 0.15
   val_samples: 64
   skip_train_samples: 200
   max_chars_per_doc: 1200

@@ -37,6 +37,7 @@ class JapaneseCompositeLoss(nn.Module):
         hidden_states: torch.Tensor,
         input_ids: torch.Tensor,
         subj_target_ids: Optional[torch.Tensor] = None,
+        subj_logits: Optional[torch.Tensor] = None,
     ) -> Dict[str, torch.Tensor]:
         # 1. Next-Token Prediction (excluding PAD, <SUBJ>, <FIELD>)
         shift_logits = logits[:, :-1, :].contiguous()
@@ -73,14 +74,21 @@ class JapaneseCompositeLoss(nn.Module):
             + (h_s.T @ h_m).pow(2).mean()
         )
 
-        # 3. <SUBJ> Transparent Subject Restoration Loss
+        # 3. <FIELD> / <SUBJ> Transparent Subject Restoration Loss
         loss_subj = logits.new_zeros((), dtype=torch.float32)
         if subj_target_ids is not None:
-            subj_mask = (input_ids == SUBJ_ID) & (subj_target_ids != IGNORE_INDEX)
+            subj_mask = ((input_ids == FIELD_ID) | (input_ids == SUBJ_ID)) & (
+                subj_target_ids != IGNORE_INDEX
+            )
             if subj_mask.any():
-                subj_hidden = hidden_states[subj_mask][:, : self.d_fact + self.d_social].float()
-                subj_logits = self.subj_predictor(subj_hidden.to(self.subj_predictor.weight.dtype))
-                loss_subj = F.cross_entropy(subj_logits.float(), subj_target_ids[subj_mask])
+                if subj_logits is not None:
+                    masked_subj_logits = subj_logits[subj_mask]
+                else:
+                    subj_hidden = hidden_states[subj_mask][:, : self.d_fact + self.d_social].float()
+                    masked_subj_logits = self.subj_predictor(
+                        subj_hidden.to(self.subj_predictor.weight.dtype)
+                    )
+                loss_subj = F.cross_entropy(masked_subj_logits.float(), subj_target_ids[subj_mask])
 
         total_loss = loss_ntp + self.lambda_ortho * loss_ortho + self.lambda_subj * loss_subj
         return {
