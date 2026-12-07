@@ -1,0 +1,180 @@
+{
+  "meta": {
+    "version": "1.0",
+    "description": "Japanese-native LLM evaluation suite for Zero-Pronoun Resolution and 3-Subspace Disentanglement (V_fact, V_social, V_modality)."
+  },
+  "zero_pronoun_resolution": [
+    {
+      "id": "zp_01",
+      "category": "conjunction_causal_continuation",
+      "context": "田中は朝から激しい頭痛がしていた。したがって、午後の会議を欠席することにした。",
+      "target_clause": "午後の会議を欠席することにした。",
+      "correct_subject": "田中",
+      "distractor_subjects": ["会議", "午後", "頭痛"],
+      "linguistic_note": "順接接続詞「したがって」の後続節における主語継続"
+    },
+    {
+      "id": "zp_02",
+      "category": "giving_receiving_te_kureru",
+      "context": "佐藤が道に迷っていたところ、通りすがりの駅員が丁寧に地図を書いてくれた。すぐに目的地へ着けた。",
+      "target_clause": "すぐに目的地へ着けた。",
+      "correct_subject": "佐藤",
+      "distractor_subjects": ["駅員", "地図", "目的地"],
+      "linguistic_note": "授受補助動詞「〜てくれた」による恩恵の受け手（ウチ側＝佐藤）への視点固定"
+    },
+    {
+      "id": "zp_03",
+      "category": "giving_receiving_te_itadaku",
+      "context": "山田は先輩に論文の構成を見てもらった。夜遅くまで修正案を作成していただいた。",
+      "target_clause": "夜遅くまで修正案を作成していただいた。",
+      "correct_subject": "先輩",
+      "distractor_subjects": ["山田", "論文", "修正案"],
+      "linguistic_note": "謙譲の授受表現「〜ていただいた」による動作主（ソト側・上位者＝先輩）の特定"
+    },
+    {
+      "id": "zp_04",
+      "category": "honorific_sonkeigo_agent",
+      "context": "部長は新入社員の鈴木に企画書を提出させた。内容に目を通された後、いくつか質問をおっしゃった。",
+      "target_clause": "いくつか質問をおっしゃった。",
+      "correct_subject": "部長",
+      "distractor_subjects": ["鈴木", "新入社員", "企画書"],
+      "linguistic_note": "尊敬語「目を通される」「おっしゃる」による動作主（部長）の識別"
+    },
+    {
+      "id": "zp_05",
+      "category": "humble_kenjogo_agent",
+      "context": "取引先の担当者が来社したため、高橋が応接室へ案内した。冷たいお茶をお出ししてから、資料を拝見した。",
+      "target_clause": "資料を拝見した。",
+      "correct_subject": "高橋",
+      "distractor_subjects": ["担当者", "取引先", "資料"],
+      "linguistic_note": "謙譲語「お出しする」「拝見する」によるウチ側動作主（高橋）の識別"
+    },
+    {
+      "id": "zp_06",
+      "category": "adversative_conjunction_shift",
+      "context": "新しいサーバーは昨日データセンターに搬入された。しかし、電源ケーブルの規格が合わなかったため、まだ起動していない。",
+      "target_clause": "まだ起動していない。",
+      "correct_subject": "サーバー",
+      "distractor_subjects": ["データセンター", "電源ケーブル", "規格"],
+      "linguistic_note": "逆接「しかし」と原因節を挟んだ長距離の主題（サーバー）維持"
+    },
+    {
+      "id": "zp_07",
+      "category": "experiencer_adjective_constraint",
+      "context": "母は弟に新しいゲーム機を買ってあげた。包装紙を開けた瞬間、とても嬉しそうだった。",
+      "target_clause": "とても嬉しそうだった。",
+      "correct_subject": "弟",
+      "distractor_subjects": ["母", "ゲーム機", "包装紙"],
+      "linguistic_note": "「〜てあげた」の受け手と感情形容詞様態「嬉しそうだ」の経験主一致"
+    },
+    {
+      "id": "zp_08",
+      "category": "temporal_clause_same_subject",
+      "context": "研究チームは実験データを再検証した。異常値の原因を特定してから、新しいモデルを再学習させた。",
+      "target_clause": "新しいモデルを再学習させた。",
+      "correct_subject": "研究チーム",
+      "distractor_subjects": ["実験データ", "異常値", "モデル"],
+      "linguistic_note": "接続助詞「〜てから」を挟む同一動作主の継続"
+    },
+    {
+      "id": "zp_09",
+      "category": "topic_wa_long_distance",
+      "context": "このアルゴリズムは計算量が少なく、メモリ消費も極めて小さい。そのため、エッジデバイス上でも高速に動作する。",
+      "target_clause": "エッジデバイス上でも高速に動作する。",
+      "correct_subject": "アルゴリズム",
+      "distractor_subjects": ["計算量", "メモリ消費", "エッジデバイス"],
+      "linguistic_note": "提題助詞「は」のスコープが順接「そのため」を超えて後続文へ及ぶ構造"
+    },
+    {
+      "id": "zp_10",
+      "category": "passive_to_active_recovery",
+      "context": "課長は顧客から厳しいクレームを受けた。すぐに事実関係を確認し、翌朝一番で謝罪に伺った。",
+      "target_clause": "翌朝一番で謝罪に伺った。",
+      "correct_subject": "課長",
+      "distractor_subjects": ["顧客", "クレーム", "事実関係"],
+      "linguistic_note": "受身文の主語（課長）が次文の謙譲表現「伺った」の動作主として継続"
+    }
+  ],
+  "nuance_contrastive_pairs": [
+    {
+      "id": "nc_01",
+      "axis": "modality_agency_suru_vs_naru",
+      "sentence_a": "来月より新しい評価制度を導入すると決めた。",
+      "sentence_b": "来月より新しい評価制度を導入する運びとなりました。",
+      "shared_fact": "来月から新しい評価制度が導入されること",
+      "contrast_dimension": "V_modality + V_social（主体的な決断 vs 周囲の流れ・敬意を含む成行的表現）"
+    },
+    {
+      "id": "nc_02",
+      "axis": "modality_abstraction_jikan_vs_toki",
+      "sentence_a": "出発まであと少しの時間が残されている。",
+      "sentence_b": "出発まであと少しのときが残されている。",
+      "shared_fact": "出発までにわずかな猶予があること",
+      "contrast_dimension": "V_modality（客観的・物理的な計測単位「時間」 vs 主観的・情緒的な節目「とき」）"
+    },
+    {
+      "id": "nc_03",
+      "axis": "social_register_plain_vs_honorific",
+      "sentence_a": "担当者がその資料を確認した。",
+      "sentence_b": "担当者様がそちらの資料をご確認なさいました。",
+      "shared_fact": "担当者が資料を確認した事実",
+      "contrast_dimension": "V_social（常体・フラットな対人距離 vs 尊敬語による上位者への敬意）"
+    },
+    {
+      "id": "nc_04",
+      "axis": "social_perspective_kureru_vs_morau",
+      "sentence_a": "先生が私に専門書を貸してくれた。",
+      "sentence_b": "私は先生に専門書を貸していただいた。",
+      "shared_fact": "先生から私へ専門書が貸与された事実",
+      "contrast_dimension": "V_social（相手主語の恩恵視点 vs 自分主語の謙譲・感謝視点）"
+    },
+    {
+      "id": "nc_05",
+      "axis": "modality_epistemic_certainty",
+      "sentence_a": "明日の午後には雨が降る。",
+      "sentence_b": "明日の午後には雨が降るだろう。",
+      "shared_fact": "明日午後の降水という命題",
+      "contrast_dimension": "V_modality（断定モダリティ vs 推量モダリティ）"
+    },
+    {
+      "id": "nc_06",
+      "axis": "modality_reification_mono_vs_koto",
+      "sentence_a": "彼が語ったものは真実だった。",
+      "sentence_b": "彼が語ったことは真実だった。",
+      "shared_fact": "彼の発言内容が真実であったこと",
+      "contrast_dimension": "V_modality（具体的な対象・実体視「もの」 vs 抽象的な事柄・命題視「こと」）"
+    },
+    {
+      "id": "nc_07",
+      "axis": "social_humble_vs_neutral",
+      "sentence_a": "明日、そちらのオフィスへ行く。",
+      "sentence_b": "明日、貴社へお伺いいたします。",
+      "shared_fact": "明日相手のオフィスを訪問する予定",
+      "contrast_dimension": "V_social（親しい間柄のカジュアル表現 vs ビジネス謙譲表現）"
+    },
+    {
+      "id": "nc_08",
+      "axis": "modality_involuntary_shimau",
+      "sentence_a": "重要な設定ファイルを削除した。",
+      "sentence_b": "重要な設定ファイルを削除してしまった。",
+      "shared_fact": "設定ファイルが削除された事実",
+      "contrast_dimension": "V_modality（単なる事実報告 vs 後悔・不本意・完了の心的態度「〜てしまう」）"
+    },
+    {
+      "id": "nc_09",
+      "axis": "modality_hearsay_evidentiality",
+      "sentence_a": "来週の学会はオンラインで開催される。",
+      "sentence_b": "来週の学会はオンラインで開催されるそうだ。",
+      "shared_fact": "来週の学会のオンライン開催という情報",
+      "contrast_dimension": "V_modality（直接的知識・確定情報 vs 伝聞証拠性「〜そうだ」）"
+    },
+    {
+      "id": "nc_10",
+      "axis": "social_request_imperative_vs_indirect",
+      "sentence_a": "至急このエラーログを調査してください。",
+      "sentence_b": "お手数ですが、至急こちらのエラーログをご調査いただけますでしょうか。",
+      "shared_fact": "エラーログの早急な調査依頼",
+      "contrast_dimension": "V_social（直接的指示 vs クッション言葉＋可能形疑問による高配慮依頼）"
+    }
+  ]
+}

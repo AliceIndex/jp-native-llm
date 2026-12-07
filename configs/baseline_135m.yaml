@@ -1,0 +1,28 @@
+experiment_name: "baseline_llama_135m"
+seed: 42
+dataset:
+  name: "izumi-lab/wikipedia-ja-20230720"
+  split: "train"
+  text_column: "text"
+  val_samples: 64
+  skip_train_samples: 200
+  max_chars_per_doc: 1200
+tokenizer:
+  type: "huggingface"
+  pretrained_name: "cyberagent/open-calm-small"
+model:
+  hidden_size: 768
+  num_layers: 16
+  num_heads: 12
+  ffn_size: 2048
+  max_seq_len: 512
+training:
+  micro_batch_size: 4
+  grad_accum_steps: 8
+  max_steps: 1000
+  eval_interval: 100
+  save_interval: 500
+  lr: 3.0e-4
+  weight_decay: 0.01
+  grad_clip: 1.0
+output_dir: "outputs/baseline_135m"
