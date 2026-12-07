@@ -5,6 +5,7 @@ import torch
 
 from src.constants import (
     FIELD_ID,
+    ROLE_CONTENT,
     ROLE_HONORIFIC,
     ROLE_SUBJ_SLOT,
     SUBJ_ID,
@@ -114,3 +115,35 @@ def test_vocab_save_load_and_freeze(tmp_path: Path) -> None:
     assert "<BOS>" not in decoded
     assert "<EOS>" not in decoded
     assert "<FIELD>" not in decoded
+
+
+def test_oov_character_fallback() -> None:
+    tok = ProposedIMETokenizer(max_vocab_size=32000, split_mode="A", freeze_vocab=False)
+    # 構成文字の一部だけ語彙に登録（「超」「戦」「艦」は登録、「弩」「級」および「戦艦」は未登録）
+    tok.encode_single("超高速の戦闘艦を見た。")
+    tok.freeze_vocab = True
+
+    text = "私は超弩級戦艦を見た。"
+    enc = tok.encode_single(text)
+    tokens = enc["tokens"]
+    ids = enc["ids"]
+    roles = enc["roles"]
+    phrases = enc["phrases"]
+
+    # 「超弩級戦艦」が丸ごと1つの UNK_ID ではなく、1文字ずつ5トークンにフォールバックされる
+    start_idx = tokens.index("超")
+    fallback_chars = tokens[start_idx : start_idx + 5]
+    assert fallback_chars == ["超", "弩", "級", "戦", "艦"]
+
+    # 既知文字（「超」「戦」「艦」）は既知ID、未知文字（「弩」「級」）のみ UNK_ID
+    assert ids[start_idx] != UNK_ID
+    assert ids[start_idx + 1] == UNK_ID
+    assert ids[start_idx + 2] == UNK_ID
+    assert ids[start_idx + 3] != UNK_ID
+    assert ids[start_idx + 4] != UNK_ID
+
+    # 全5文字が ROLE_CONTENT と同一 phrase_span_id を保持している
+    for offset in range(5):
+        assert roles[start_idx + offset] & ROLE_CONTENT
+    assert len(set(phrases[start_idx : start_idx + 5])) == 1
+    assert enc["raw_char_count"] == len(text)

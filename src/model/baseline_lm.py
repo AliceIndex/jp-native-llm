@@ -102,9 +102,14 @@ class BaselineLlamaLM(nn.Module):
             if module.padding_idx is not None:
                 module.weight.data[module.padding_idx].zero_()
 
-    def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+    def forward_with_hidden(self, input_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         x = self.token_embed(input_ids)
         for layer in self.layers:
             x = layer(x)
-        x = self.final_norm(x)
-        return self.lm_head(x)
+        hidden_states = self.final_norm(x)
+        logits = self.lm_head(hidden_states)
+        return logits, hidden_states
+
+    def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+        logits, _ = self.forward_with_hidden(input_ids)
+        return logits

@@ -67,6 +67,22 @@ class ProposedIMETokenizer:
         }
         self._next_id: int = RESERVED_OFFSET
 
+        if not self.freeze_vocab and self.max_vocab_size >= 4096:
+            self._seed_basic_characters()
+
+    def _seed_basic_characters(self) -> None:
+        """Pre-register ASCII, Hiragana, and Katakana characters for open-vocabulary fallback."""
+        ranges = [
+            range(0x21, 0x7F),      # Printable ASCII (excluding space)
+            range(0x3041, 0x3097),  # Hiragana
+            range(0x30A1, 0x30FB),  # Katakana
+        ]
+        for code_range in ranges:
+            for code in code_range:
+                self._get_or_add_token_id(chr(code))
+        for extra in ("ー", "、", "。", "・", "「", "」", "（", "）"):
+            self._get_or_add_token_id(extra)
+
     @property
     def vocab_size(self) -> int:
         return len(self.token_to_id)
@@ -182,14 +198,31 @@ class ProposedIMETokenizer:
                     roles[-1] |= ROLE_SUBJ_SLOT
                 clause_has_subject = True
 
-            # Step D: Append morpheme token
-            tid = self._get_or_add_token_id(surface)
-            ids.append(tid)
-            roles.append(role)
-            phrases.append(phrase_id)
-            clauses.append(clause_id)
-            tokens.append(surface)
-            raw_char_count += len(surface)
+            # Step D: Append morpheme token (with 1-char fallback for OOV multi-char tokens)
+            if surface in self.token_to_id:
+                sub_tokens = [surface]
+            elif not self.freeze_vocab and self._next_id < self.max_vocab_size:
+                # Guarantee constituent characters are registered during warmup
+                if len(surface) >= 2:
+                    for ch in surface:
+                        self._get_or_add_token_id(ch)
+                sub_tokens = [surface]
+            elif len(surface) >= 2:
+                # Open-vocabulary 1-character fallback
+                sub_tokens = list(surface)
+            else:
+                sub_tokens = [surface]
+
+            for tok_str in sub_tokens:
+                if len(ids) >= max_len - 1:
+                    break
+                tid = self._get_or_add_token_id(tok_str)
+                ids.append(tid)
+                roles.append(role)
+                phrases.append(phrase_id)
+                clauses.append(clause_id)
+                tokens.append(tok_str)
+                raw_char_count += len(tok_str)
 
             # Step E: Update triggers for subsequent tokens
             if in_conjunction or pos0 == "接続詞" or surface in CONJUNCTION_TRIGGERS:
