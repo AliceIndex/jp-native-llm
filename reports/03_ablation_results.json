@@ -1,0 +1,126 @@
+{
+  "metadata": {
+    "timestamp": "2026-12-08 17:23:38",
+    "platform": "Windows 10",
+    "torch_version": "2.6.0+cu124",
+    "device_name": "NVIDIA GeForce RTX 3060",
+    "steps": 500,
+    "seed": 42,
+    "config_path": "configs/proposed_135m.yaml",
+    "benchmark_path": "data\\eval_benchmark_ja.json",
+    "datasets": [
+      {
+        "name": "izumi-lab/wikipedia-ja-20230720",
+        "split": "train",
+        "text_column": "text",
+        "prob": 0.5
+      },
+      {
+        "name": "globis-university/aozorabunko-clean",
+        "split": "train",
+        "text_column": "text",
+        "prob": 0.35
+      },
+      {
+        "name": "izumi-lab/wikinews-ja-20230728",
+        "split": "train",
+        "text_column": "text",
+        "prob": 0.15
+      }
+    ],
+    "hidden_size": 768,
+    "d_fact": 384,
+    "d_social": 192,
+    "d_modality": 192
+  },
+  "results": [
+    {
+      "key": "full",
+      "label": "Full Proposed (`full`)",
+      "description": "全提案機構を有効化（直交正則化 + 非対称RoPE + 文脈内Pointer）",
+      "flags": {
+        "use_ortho_reg": true,
+        "use_asymmetric_rope": true,
+        "use_pointer_copy": true
+      },
+      "zero_pronoun_accuracy": 0.3,
+      "zero_pronoun_seq_accuracy": 0.4,
+      "sim_v_fact": 0.6944,
+      "sim_v_social_modality": 0.6155,
+      "disentanglement_gap": 0.0789,
+      "train_loss": 6.0366,
+      "val_loss": 4.995,
+      "val_bpc": 4.4598,
+      "val_ppl": 147.668,
+      "elapsed_sec": 1055.78,
+      "delta_accuracy": 0.0,
+      "delta_gap": 0.0
+    },
+    {
+      "key": "no_ortho",
+      "label": "w/o Orthogonal Reg (`no_ortho`)",
+      "description": "空間間の直交正則化ロスを無効化（`use_ortho_reg=False`）",
+      "flags": {
+        "use_ortho_reg": false,
+        "use_asymmetric_rope": true,
+        "use_pointer_copy": true
+      },
+      "zero_pronoun_accuracy": 0.6,
+      "zero_pronoun_seq_accuracy": 0.2,
+      "sim_v_fact": 0.7527,
+      "sim_v_social_modality": 0.6621,
+      "disentanglement_gap": 0.0906,
+      "train_loss": 6.0243,
+      "val_loss": 4.9988,
+      "val_bpc": 4.4632,
+      "val_ppl": 148.2337,
+      "elapsed_sec": 1034.1,
+      "delta_accuracy": 0.3,
+      "delta_gap": 0.0117
+    },
+    {
+      "key": "sym_rope",
+      "label": "w/o Asymmetric RoPE (`sym_rope`)",
+      "description": "非対称RoPEを無効化し、全次元に標準対称RoPEを適用（`use_asymmetric_rope=False`）",
+      "flags": {
+        "use_ortho_reg": true,
+        "use_asymmetric_rope": false,
+        "use_pointer_copy": true
+      },
+      "zero_pronoun_accuracy": 0.4,
+      "zero_pronoun_seq_accuracy": 0.3,
+      "sim_v_fact": 0.6722,
+      "sim_v_social_modality": 0.594,
+      "disentanglement_gap": 0.0782,
+      "train_loss": 5.9458,
+      "val_loss": 4.9169,
+      "val_bpc": 4.3901,
+      "val_ppl": 136.5756,
+      "elapsed_sec": 1005.94,
+      "delta_accuracy": 0.1,
+      "delta_gap": -0.0007
+    },
+    {
+      "key": "no_pointer",
+      "label": "w/o Pointer Copy (`no_pointer`)",
+      "description": "文脈内Pointer機構をバイパスし、LM Headのみで`<SUBJ>`を予測（`use_pointer_copy=False`）",
+      "flags": {
+        "use_ortho_reg": true,
+        "use_asymmetric_rope": true,
+        "use_pointer_copy": false
+      },
+      "zero_pronoun_accuracy": 0.4,
+      "zero_pronoun_seq_accuracy": 0.3,
+      "sim_v_fact": 0.7717,
+      "sim_v_social_modality": 0.7029,
+      "disentanglement_gap": 0.0688,
+      "train_loss": 6.0177,
+      "val_loss": 5.0206,
+      "val_bpc": 4.4827,
+      "val_ppl": 151.499,
+      "elapsed_sec": 1016.04,
+      "delta_accuracy": 0.1,
+      "delta_gap": -0.0101
+    }
+  ]
+}

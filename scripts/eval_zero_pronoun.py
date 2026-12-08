@@ -475,6 +475,9 @@ def load_proposed_model(
             modality_ratio=float(m_cfg["modality_ratio"]),
             theta_fact=float(m_cfg["theta_fact"]),
             theta_social=float(m_cfg["theta_social"]),
+            use_ortho_reg=bool(m_cfg.get("use_ortho_reg", True)),
+            use_asymmetric_rope=bool(m_cfg.get("use_asymmetric_rope", True)),
+            use_pointer_copy=bool(m_cfg.get("use_pointer_copy", True)),
         ).to(device)
         model.load_state_dict(ckpt["model_state_dict"], strict=False)
     else:

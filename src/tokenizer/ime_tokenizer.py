@@ -49,6 +49,7 @@ class ProposedIMETokenizer:
         max_vocab_size: int = 32000,
         split_mode: str = "A",
         freeze_vocab: bool = False,
+        vocab_path: Optional[str] = None,
     ) -> None:
         if split_mode not in _SPLIT_MODE_MAP:
             raise ValueError(f"split_mode must be one of {list(_SPLIT_MODE_MAP)}, got {split_mode!r}")
@@ -60,6 +61,28 @@ class ProposedIMETokenizer:
         self.freeze_vocab = freeze_vocab
         self._sudachi_mode = _SPLIT_MODE_MAP[split_mode]
         self._tokenizer = Dictionary().tokenizer()
+
+        if vocab_path is not None:
+            payload = json.loads(Path(vocab_path).read_text(encoding="utf-8"))
+            token_to_id: Dict[str, int] = {
+                str(k): int(v) for k, v in payload["token_to_id"].items()
+            }
+            if len(token_to_id) != max_vocab_size:
+                raise ValueError(
+                    f"vocab_size mismatch: expected {max_vocab_size}, got {len(token_to_id)} in {vocab_path!r}"
+                )
+            for tid, tok_str in SPECIAL_TOKEN_STRINGS.items():
+                if token_to_id.get(tok_str) != tid:
+                    raise ValueError(
+                        f"Special token mismatch in {vocab_path!r}: expected {tok_str!r}={tid}, "
+                        f"got {token_to_id.get(tok_str)}"
+                    )
+            self.token_to_id = token_to_id
+            self.id_to_token = {v: k for k, v in token_to_id.items()}
+            normal_ids = [tid for tid in token_to_id.values() if tid >= RESERVED_OFFSET]
+            self._next_id = max(normal_ids, default=RESERVED_OFFSET - 1) + 1
+            self.freeze_vocab = True
+            return
 
         self.token_to_id: Dict[str, int] = {
             token: tid for tid, token in SPECIAL_TOKEN_STRINGS.items()
@@ -112,15 +135,29 @@ class ProposedIMETokenizer:
         path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
     @classmethod
-    def load_vocab(cls, filepath: str, freeze_vocab: bool = True) -> "ProposedIMETokenizer":
+    def load_vocab(
+        cls,
+        filepath: str,
+        freeze_vocab: bool = True,
+        expected_vocab_size: Optional[int] = None,
+    ) -> "ProposedIMETokenizer":
         """Restore a tokenizer instance from a saved JSON vocabulary file."""
         payload = json.loads(Path(filepath).read_text(encoding="utf-8"))
+        max_vocab_size = int(payload["max_vocab_size"])
+        if expected_vocab_size is not None and max_vocab_size != expected_vocab_size:
+            raise ValueError(
+                f"vocab_size mismatch: expected {expected_vocab_size}, got {max_vocab_size}"
+            )
         instance = cls(
-            max_vocab_size=int(payload["max_vocab_size"]),
+            max_vocab_size=max_vocab_size,
             split_mode=str(payload["split_mode"]),
             freeze_vocab=freeze_vocab,
         )
         token_to_id: Dict[str, int] = {str(k): int(v) for k, v in payload["token_to_id"].items()}
+        if expected_vocab_size is not None and len(token_to_id) != expected_vocab_size:
+            raise ValueError(
+                f"vocab_size mismatch: expected {expected_vocab_size}, got {len(token_to_id)}"
+            )
         instance.token_to_id = token_to_id
         instance.id_to_token = {v: k for k, v in token_to_id.items()}
         normal_ids = [tid for tid in token_to_id.values() if tid >= RESERVED_OFFSET]

@@ -17,7 +17,7 @@ from src.constants import (
     SUBSPACE_MODALITY,
     SUBSPACE_SOCIAL,
 )
-from src.model.rope import AsymmetricJapaneseRoPE
+from src.model.rope import AsymmetricJapaneseRoPE, StandardRoPE
 
 
 def build_partitioned_masks(
@@ -82,6 +82,7 @@ class JapanesePartitionedAttention(nn.Module):
         modality_ratio: float = 0.25,
         theta_fact: float = 1_000_000.0,
         theta_social: float = 50_000.0,
+        use_asymmetric_rope: bool = True,
     ) -> None:
         super().__init__()
         if hidden_size % num_heads != 0:
@@ -109,11 +110,15 @@ class JapanesePartitionedAttention(nn.Module):
         self.k_proj = nn.Linear(hidden_size, hidden_size, bias=False)
         self.v_proj = nn.Linear(hidden_size, hidden_size, bias=False)
 
-        self.rope = AsymmetricJapaneseRoPE(
-            head_dim=self.head_dim,
-            theta_fact=theta_fact,
-            theta_social=theta_social,
-        )
+        self.use_asymmetric_rope = use_asymmetric_rope
+        if self.use_asymmetric_rope:
+            self.rope: nn.Module = AsymmetricJapaneseRoPE(
+                head_dim=self.head_dim,
+                theta_fact=theta_fact,
+                theta_social=theta_social,
+            )
+        else:
+            self.rope = StandardRoPE(head_dim=self.head_dim, theta=10000.0)
 
         # Block-diagonal output projections preserve subspace orthogonality
         self.o_proj_fact = nn.Linear(self.d_fact, self.d_fact, bias=False)
@@ -155,13 +160,17 @@ class JapanesePartitionedAttention(nn.Module):
         v = self.v_proj(x).view(bsz, seq_len, self.num_heads, self.head_dim).transpose(1, 2)
 
         split_sizes = (self.h_fact, self.h_social, self.h_modality)
-        q_f, q_s, q_m = torch.split(q, split_sizes, dim=1)
-        k_f, k_s, k_m = torch.split(k, split_sizes, dim=1)
+        if self.use_asymmetric_rope:
+            q_f, q_s, q_m = torch.split(q, split_sizes, dim=1)
+            k_f, k_s, k_m = torch.split(k, split_sizes, dim=1)
+            q_f, k_f, q_s, k_s, q_m, k_m = self.rope(
+                q_f, k_f, q_s, k_s, q_m, k_m, token_pos_ids, clause_span_ids
+            )
+        else:
+            q, k = self.rope(q, k, token_pos_ids)
+            q_f, q_s, q_m = torch.split(q, split_sizes, dim=1)
+            k_f, k_s, k_m = torch.split(k, split_sizes, dim=1)
         v_f, v_s, v_m = torch.split(v, split_sizes, dim=1)
-
-        q_f, k_f, q_s, k_s, q_m, k_m = self.rope(
-            q_f, k_f, q_s, k_s, q_m, k_m, token_pos_ids, clause_span_ids
-        )
 
         out_f, w_f = self._attend(q_f, k_f, v_f, fact_mask, return_attn_weights)
         out_s, w_s = self._attend(q_s, k_s, v_s, social_mask, return_attn_weights)

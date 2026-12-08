@@ -91,13 +91,47 @@ def _resolve_dataset_entries(ds_cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
     ]
 
 
+def format_dialogue_session(row: Dict[str, Any], text_col: str = "conversations") -> str:
+    """Concatenate multi-turn dialogue utterances in chronological order into one session text."""
+    turns = row.get(text_col)
+    if isinstance(turns, str):
+        return turns
+    if not isinstance(turns, list):
+        return str(turns or "")
+
+    utterances: List[str] = []
+    for idx, turn in enumerate(turns):
+        if isinstance(turn, dict):
+            val = turn.get("value") or turn.get("text") or turn.get("utterance") or ""
+        else:
+            val = str(turn or "")
+        val = val.strip()
+        if not val:
+            continue
+        # Strip roleplay system prompt header in JINIAC/real-persona-chat first turn
+        if idx == 0 and val.startswith("あなたはチャットボットです。") and "\n\n" in val:
+            val = val.split("\n\n", 1)[1].strip()
+        if val:
+            utterances.append(val)
+    return "\n".join(utterances)
+
+
 def _load_and_normalize_stream(entry: Dict[str, Any]) -> Any:
     """Load a streaming HF dataset, validate its text column, and normalize schema to 'text'."""
     name = entry["name"]
     split = entry["split"]
     text_col = entry["text_column"]
 
-    ds = load_dataset(name, split=split, streaming=True)
+    try:
+        ds = load_dataset(name, split=split, streaming=True)
+    except RuntimeError as exc:
+        if "Dataset scripts are no longer supported" in str(exc) and name == "nu-dialogue/real-persona-chat":
+            name = "JINIAC/real-persona-chat"
+            text_col = "conversations"
+            ds = load_dataset(name, split=split, streaming=True)
+        else:
+            raise
+
     col_names = getattr(ds, "column_names", None)
     if col_names is not None and text_col not in col_names:
         raise KeyError(f"Column '{text_col}' not found in '{name}' (available: {list(col_names)})")
@@ -108,7 +142,11 @@ def _load_and_normalize_stream(entry: Dict[str, Any]) -> Any:
         avail = list(first_row.keys()) if isinstance(first_row, dict) else type(first_row)
         raise KeyError(f"Column '{text_col}' not found in '{name}' (available: {avail})")
 
-    if hasattr(ds, "select_columns"):
+    if text_col in ("conversations", "utterances") or isinstance(first_row.get(text_col), list):
+        ds = ds.map(lambda row, col=text_col: {"text": format_dialogue_session(row, col)})
+        if hasattr(ds, "select_columns"):
+            ds = ds.select_columns(["text"])
+    elif hasattr(ds, "select_columns"):
         ds = ds.select_columns([text_col])
         if text_col != "text" and hasattr(ds, "rename_column"):
             ds = ds.rename_column(text_col, "text")
@@ -322,24 +360,35 @@ def train_model(
 
     if mode_name == "proposed":
         tok_cfg = cfg["tokenizer"]
-        tokenizer = ProposedIMETokenizer(
-            max_vocab_size=int(tok_cfg["max_vocab_size"]),
-            split_mode=str(tok_cfg["split_mode"]),
-            freeze_vocab=False,
-        )
-        # Pre-warm vocabulary on validation texts + first 2,000 training stream articles
-        for vt in val_texts:
-            tokenizer.encode_single(vt, max_len=max_seq_len)
-        warmup_docs = 0
-        for _ in range(2000):
-            doc = next(train_iter, None)
-            if doc is None:
-                break
-            tokenizer.encode_single(doc, max_len=max_seq_len)
-            warmup_docs += 1
-        print(f"[proposed] Warmed up vocabulary with {warmup_docs} stream docs (vocab_size={tokenizer.vocab_size})")
-
         vocab_size = int(tok_cfg["max_vocab_size"])
+        vocab_path = tok_cfg.get("vocab_path")
+        if vocab_path and Path(vocab_path).exists():
+            tokenizer = ProposedIMETokenizer(
+                max_vocab_size=vocab_size,
+                split_mode=str(tok_cfg["split_mode"]),
+                vocab_path=str(vocab_path),
+            )
+            print(f"[proposed] Loaded fixed vocabulary from {vocab_path} (vocab_size={tokenizer.vocab_size})")
+        else:
+            tokenizer = ProposedIMETokenizer(
+                max_vocab_size=vocab_size,
+                split_mode=str(tok_cfg["split_mode"]),
+                freeze_vocab=False,
+            )
+            # Pre-warm vocabulary on validation texts + first 2,000 training stream articles
+            for vt in val_texts:
+                tokenizer.encode_single(vt, max_len=max_seq_len)
+            warmup_docs = 0
+            for _ in range(2000):
+                doc = next(train_iter, None)
+                if doc is None:
+                    break
+                tokenizer.encode_single(doc, max_len=max_seq_len)
+                warmup_docs += 1
+            print(f"[proposed] Warmed up vocabulary with {warmup_docs} stream docs (vocab_size={tokenizer.vocab_size})")
+        use_ortho_reg = bool(model_cfg.get("use_ortho_reg", True))
+        use_asymmetric_rope = bool(model_cfg.get("use_asymmetric_rope", True))
+        use_pointer_copy = bool(model_cfg.get("use_pointer_copy", True))
         model = ProposedJapaneseLM(
             vocab_size=vocab_size,
             hidden_size=int(model_cfg["hidden_size"]),
@@ -351,6 +400,9 @@ def train_model(
             modality_ratio=float(model_cfg["modality_ratio"]),
             theta_fact=float(model_cfg["theta_fact"]),
             theta_social=float(model_cfg["theta_social"]),
+            use_ortho_reg=use_ortho_reg,
+            use_asymmetric_rope=use_asymmetric_rope,
+            use_pointer_copy=use_pointer_copy,
         ).to(device)
         loss_cfg = cfg["loss"]
         criterion = JapaneseCompositeLoss(
@@ -358,6 +410,7 @@ def train_model(
             hidden_size=int(model_cfg["hidden_size"]),
             lambda_ortho=float(loss_cfg["lambda_ortho"]),
             lambda_subj=float(loss_cfg["lambda_subj"]),
+            use_ortho_reg=use_ortho_reg,
         ).to(device)
         params = list(model.parameters())
     else:

@@ -1,0 +1,47 @@
+{
+  "timestamp": "2026-12-08 17:48:19",
+  "num_docs_requested": 30000,
+  "seed": 42,
+  "split_mode": "B",
+  "target_vocab_size": 32000,
+  "datasets": [
+    {
+      "name": "izumi-lab/wikipedia-ja-20230720",
+      "split": "train",
+      "text_column": "text",
+      "prob": 0.35
+    },
+    {
+      "name": "globis-university/aozorabunko-clean",
+      "split": "train",
+      "text_column": "text",
+      "prob": 0.25
+    },
+    {
+      "name": "izumi-lab/wikinews-ja-20230728",
+      "split": "train",
+      "text_column": "text",
+      "prob": 0.15
+    },
+    {
+      "name": "JINIAC/real-persona-chat",
+      "split": "train",
+      "text_column": "conversations",
+      "prob": 0.25
+    }
+  ],
+  "docs_processed": 30000,
+  "total_tokens_processed": 15299675,
+  "unique_morphemes_observed": 216001,
+  "actual_vocab_size": 32000,
+  "colloquial_coverage": {
+    "total_tokens": 91,
+    "unk_tokens": 0,
+    "token_coverage_rate": 1.0
+  },
+  "literary_coverage": {
+    "total_tokens": 100,
+    "unk_tokens": 0,
+    "token_coverage_rate": 1.0
+  }
+}

@@ -131,7 +131,7 @@ class ModelOutput:
             self.logits,
             "logits",
             self.logits.shape,
-            (torch.float32, torch.bfloat16),
+            (torch.float32, torch.bfloat16, torch.float16),
             device,
         )
         if self.hidden_states.shape[:2] != (batch_size, seq_len):
@@ -153,7 +153,7 @@ class ModelOutput:
                 self.subj_logits,
                 "subj_logits",
                 self.logits.shape,
-                (torch.float32, torch.bfloat16),
+                (torch.float32, torch.bfloat16, torch.float16),
                 device,
             )
 

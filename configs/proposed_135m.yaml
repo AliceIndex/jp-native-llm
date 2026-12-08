@@ -5,15 +5,19 @@ data:
     - name: "izumi-lab/wikipedia-ja-20230720"
       split: "train"
       text_column: "text"
-      prob: 0.5
+      prob: 0.35
     - name: "globis-university/aozorabunko-clean"
       split: "train"
       text_column: "text"
-      prob: 0.35
+      prob: 0.25
     - name: "izumi-lab/wikinews-ja-20230728"
       split: "train"
       text_column: "text"
       prob: 0.15
+    - name: "JINIAC/real-persona-chat" # Parquet mirror of nu-dialogue/real-persona-chat
+      split: "train"
+      text_column: "conversations"
+      prob: 0.25
   val_samples: 64
   skip_train_samples: 200
   max_chars_per_doc: 1200
@@ -21,6 +25,7 @@ tokenizer:
   type: "ime_japanese"
   max_vocab_size: 32000
   split_mode: "B"
+  vocab_path: "data/vocab.json"
 model:
   hidden_size: 768
   num_layers: 16
@@ -32,9 +37,13 @@ model:
   modality_ratio: 0.25
   theta_fact: 1000000.0
   theta_social: 50000.0
+  use_ortho_reg: true
+  use_asymmetric_rope: true
+  use_pointer_copy: true
 loss:
   lambda_ortho: 0.05
   lambda_subj: 0.15
+  ortho_warmup_steps: 300
 training:
   micro_batch_size: 4
   grad_accum_steps: 8

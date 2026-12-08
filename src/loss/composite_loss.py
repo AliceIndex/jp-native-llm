@@ -9,6 +9,19 @@ import torch.nn.functional as F
 from src.constants import FIELD_ID, IGNORE_INDEX, PAD_ID, SUBJ_ID
 
 
+def compute_ortho_lambda(
+    base_lambda: float,
+    step: int,
+    ortho_warmup_steps: int = 0,
+) -> float:
+    """Linearly warm up orthogonal regularization weight from 0.0 to base_lambda."""
+    if ortho_warmup_steps <= 0 or step >= ortho_warmup_steps:
+        return float(base_lambda)
+    if step <= 0:
+        return 0.0
+    return float(base_lambda) * (float(step) / float(ortho_warmup_steps))
+
+
 class JapaneseCompositeLoss(nn.Module):
     """Combined training objective preventing subspace collapse and learning zero-pronoun subjects."""
 
@@ -18,12 +31,16 @@ class JapaneseCompositeLoss(nn.Module):
         hidden_size: int = 768,
         lambda_ortho: float = 0.05,
         lambda_subj: float = 0.15,
+        use_ortho_reg: bool = True,
+        ortho_warmup_steps: int = 0,
     ) -> None:
         super().__init__()
         self.vocab_size = vocab_size
         self.hidden_size = hidden_size
         self.lambda_ortho = lambda_ortho
         self.lambda_subj = lambda_subj
+        self.use_ortho_reg = use_ortho_reg
+        self.ortho_warmup_steps = ortho_warmup_steps
 
         self.d_fact = hidden_size // 2
         self.d_social = hidden_size // 4
@@ -38,6 +55,7 @@ class JapaneseCompositeLoss(nn.Module):
         input_ids: torch.Tensor,
         subj_target_ids: Optional[torch.Tensor] = None,
         subj_logits: Optional[torch.Tensor] = None,
+        current_step: Optional[int] = None,
     ) -> Dict[str, torch.Tensor]:
         # 1. Next-Token Prediction (excluding PAD, <SUBJ>, <FIELD>)
         shift_logits = logits[:, :-1, :].contiguous()
@@ -56,23 +74,26 @@ class JapaneseCompositeLoss(nn.Module):
         )
 
         # 2. Subspace Orthogonality Regularization
-        flat = hidden_states.reshape(-1, hidden_states.size(-1))
-        if flat.size(0) > 2048:
-            idx = torch.randperm(flat.size(0), device=flat.device)[:2048]
-            flat = flat[idx]
+        if self.use_ortho_reg and self.lambda_ortho > 0.0:
+            flat = hidden_states.reshape(-1, hidden_states.size(-1))
+            if flat.size(0) > 2048:
+                idx = torch.randperm(flat.size(0), device=flat.device)[:2048]
+                flat = flat[idx]
 
-        h_f, h_s, h_m = torch.split(
-            flat.float(), (self.d_fact, self.d_social, self.d_modality), dim=-1
-        )
-        h_f = F.normalize(h_f, p=2, dim=0, eps=1e-8)
-        h_s = F.normalize(h_s, p=2, dim=0, eps=1e-8)
-        h_m = F.normalize(h_m, p=2, dim=0, eps=1e-8)
+            h_f, h_s, h_m = torch.split(
+                flat.float(), (self.d_fact, self.d_social, self.d_modality), dim=-1
+            )
+            h_f = F.normalize(h_f, p=2, dim=0, eps=1e-8)
+            h_s = F.normalize(h_s, p=2, dim=0, eps=1e-8)
+            h_m = F.normalize(h_m, p=2, dim=0, eps=1e-8)
 
-        loss_ortho = (
-            (h_f.T @ h_s).pow(2).mean()
-            + (h_f.T @ h_m).pow(2).mean()
-            + (h_s.T @ h_m).pow(2).mean()
-        )
+            loss_ortho = (
+                (h_f.T @ h_s).pow(2).mean()
+                + (h_f.T @ h_m).pow(2).mean()
+                + (h_s.T @ h_m).pow(2).mean()
+            )
+        else:
+            loss_ortho = logits.new_zeros((), dtype=torch.float32)
 
         # 3. <FIELD> / <SUBJ> Transparent Subject Restoration Loss
         loss_subj = logits.new_zeros((), dtype=torch.float32)
@@ -90,7 +111,12 @@ class JapaneseCompositeLoss(nn.Module):
                     )
                 loss_subj = F.cross_entropy(masked_subj_logits.float(), subj_target_ids[subj_mask])
 
-        total_loss = loss_ntp + self.lambda_ortho * loss_ortho + self.lambda_subj * loss_subj
+        effective_lambda_ortho = (
+            compute_ortho_lambda(self.lambda_ortho, current_step, self.ortho_warmup_steps)
+            if current_step is not None
+            else self.lambda_ortho
+        )
+        total_loss = loss_ntp + effective_lambda_ortho * loss_ortho + self.lambda_subj * loss_subj
         return {
             "loss": total_loss,
             "loss_ntp": loss_ntp.detach(),

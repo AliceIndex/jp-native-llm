@@ -1,5 +1,6 @@
 """Proposed Japanese-Native Transformer LM with 3-subspace partitioning."""
 
+from dataclasses import dataclass
 import math
 from typing import Dict, Optional, Tuple
 
@@ -11,6 +12,28 @@ from src.constants import BOS_ID, EOS_ID, FIELD_ID, PAD_ID, SUBJ_ID
 from src.contracts import ModelInputBatch, ModelOutput
 from src.model.attention import JapanesePartitionedAttention, build_partitioned_masks
 from src.model.layers import CrossSubspaceInteractionGate, RMSNorm, SwiGLUFFN
+
+
+@dataclass
+class ProposedModelConfig:
+    """Configuration for ProposedJapaneseLM and ablation study flags."""
+
+    vocab_size: int = 32000
+    hidden_size: int = 768
+    num_layers: int = 16
+    num_heads: int = 12
+    ffn_size: int = 2048
+    max_seq_len: int = 512
+    fact_ratio: float = 0.5
+    social_ratio: float = 0.25
+    modality_ratio: float = 0.25
+    theta_fact: float = 1_000_000.0
+    theta_social: float = 50_000.0
+    lambda_ortho: float = 0.05
+    lambda_subj: float = 0.15
+    use_ortho_reg: bool = True
+    use_asymmetric_rope: bool = True
+    use_pointer_copy: bool = True
 
 
 class ProposedJapaneseBlock(nn.Module):
@@ -27,6 +50,7 @@ class ProposedJapaneseBlock(nn.Module):
         theta_fact: float = 1_000_000.0,
         theta_social: float = 50_000.0,
         bottleneck_dim: int = 128,
+        use_asymmetric_rope: bool = True,
     ) -> None:
         super().__init__()
         self.attn = JapanesePartitionedAttention(
@@ -37,6 +61,7 @@ class ProposedJapaneseBlock(nn.Module):
             modality_ratio=modality_ratio,
             theta_fact=theta_fact,
             theta_social=theta_social,
+            use_asymmetric_rope=use_asymmetric_rope,
         )
         self.d_fact = self.attn.d_fact
         self.d_social = self.attn.d_social
@@ -100,10 +125,32 @@ class ProposedJapaneseLM(nn.Module):
         modality_ratio: float = 0.25,
         theta_fact: float = 1_000_000.0,
         theta_social: float = 50_000.0,
+        use_ortho_reg: bool = True,
+        use_asymmetric_rope: bool = True,
+        use_pointer_copy: bool = True,
+        config: Optional[ProposedModelConfig] = None,
     ) -> None:
         super().__init__()
+        if config is not None:
+            vocab_size = config.vocab_size
+            hidden_size = config.hidden_size
+            num_layers = config.num_layers
+            num_heads = config.num_heads
+            ffn_size = config.ffn_size
+            fact_ratio = config.fact_ratio
+            social_ratio = config.social_ratio
+            modality_ratio = config.modality_ratio
+            theta_fact = config.theta_fact
+            theta_social = config.theta_social
+            use_ortho_reg = config.use_ortho_reg
+            use_asymmetric_rope = config.use_asymmetric_rope
+            use_pointer_copy = config.use_pointer_copy
+
         self.vocab_size = vocab_size
         self.hidden_size = hidden_size
+        self.use_ortho_reg = use_ortho_reg
+        self.use_asymmetric_rope = use_asymmetric_rope
+        self.use_pointer_copy = use_pointer_copy
 
         self.token_embed = nn.Embedding(vocab_size, hidden_size, padding_idx=PAD_ID)
         self.role_embed = nn.Embedding(256, hidden_size)
@@ -119,6 +166,7 @@ class ProposedJapaneseLM(nn.Module):
                     modality_ratio=modality_ratio,
                     theta_fact=theta_fact,
                     theta_social=theta_social,
+                    use_asymmetric_rope=use_asymmetric_rope,
                 )
                 for _ in range(num_layers)
             ]
@@ -135,6 +183,14 @@ class ProposedJapaneseLM(nn.Module):
         self.apply(self._init_weights)
         for layer in self.layers:
             nn.init.zeros_(layer.interaction_gate.up_proj.weight)
+        if not self.use_pointer_copy:
+            for param in (
+                self.subj_query_proj.weight,
+                self.subj_key_proj.weight,
+                self.subj_predictor.weight,
+                self.pointer_scale,
+            ):
+                param.requires_grad_(False)
 
     def _init_weights(self, module: nn.Module) -> None:
         if isinstance(module, nn.Linear):
@@ -180,7 +236,10 @@ class ProposedJapaneseLM(nn.Module):
 
         hidden_states = self.final_norm(x)
         logits = self.lm_head(hidden_states)
-        subj_logits = self._compute_subj_logits(hidden_states, batch)
+        if self.use_pointer_copy:
+            subj_logits = self._compute_subj_logits(hidden_states, batch)
+        else:
+            subj_logits = logits
         return ModelOutput(
             logits=logits,
             hidden_states=hidden_states,
