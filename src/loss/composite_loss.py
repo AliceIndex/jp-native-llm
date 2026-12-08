@@ -1,6 +1,6 @@
 """Composite loss for ProposedJapaneseLM: NTP + subspace orthogonality + <SUBJ> restoration."""
 
-from typing import Dict, Optional
+from typing import Dict, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -22,6 +22,28 @@ def compute_ortho_lambda(
     return float(base_lambda) * (float(step) / float(ortho_warmup_steps))
 
 
+def compute_loss_weights(
+    base_ortho: float,
+    base_subj: float,
+    step: int,
+    total_steps: int = 0,
+    ortho_warmup_steps: int = 0,
+    anti_collapse_start_ratio: float = 0.6,
+    anti_collapse_max_scale: float = 1.0,
+) -> Tuple[float, float]:
+    """Compute effective (lambda_ortho, lambda_subj) with warmup and late-phase anti-collapse ramp."""
+    eff_ortho = compute_ortho_lambda(base_ortho, step, ortho_warmup_steps)
+    eff_subj = float(base_subj)
+    if anti_collapse_max_scale > 1.0 and total_steps > 0:
+        start_step = int(round(total_steps * anti_collapse_start_ratio))
+        if step > start_step:
+            progress = min(1.0, float(step - start_step) / float(max(1, total_steps - start_step)))
+            scale = 1.0 + (anti_collapse_max_scale - 1.0) * progress
+            eff_ortho *= scale
+            eff_subj *= scale
+    return eff_ortho, eff_subj
+
+
 class JapaneseCompositeLoss(nn.Module):
     """Combined training objective preventing subspace collapse and learning zero-pronoun subjects."""
 
@@ -33,6 +55,9 @@ class JapaneseCompositeLoss(nn.Module):
         lambda_subj: float = 0.15,
         use_ortho_reg: bool = True,
         ortho_warmup_steps: int = 0,
+        total_steps: int = 0,
+        anti_collapse_start_ratio: float = 0.6,
+        anti_collapse_max_scale: float = 1.0,
     ) -> None:
         super().__init__()
         self.vocab_size = vocab_size
@@ -41,6 +66,9 @@ class JapaneseCompositeLoss(nn.Module):
         self.lambda_subj = lambda_subj
         self.use_ortho_reg = use_ortho_reg
         self.ortho_warmup_steps = ortho_warmup_steps
+        self.total_steps = total_steps
+        self.anti_collapse_start_ratio = anti_collapse_start_ratio
+        self.anti_collapse_max_scale = anti_collapse_max_scale
 
         self.d_fact = hidden_size // 2
         self.d_social = hidden_size // 4
@@ -111,12 +139,19 @@ class JapaneseCompositeLoss(nn.Module):
                     )
                 loss_subj = F.cross_entropy(masked_subj_logits.float(), subj_target_ids[subj_mask])
 
-        effective_lambda_ortho = (
-            compute_ortho_lambda(self.lambda_ortho, current_step, self.ortho_warmup_steps)
-            if current_step is not None
-            else self.lambda_ortho
-        )
-        total_loss = loss_ntp + effective_lambda_ortho * loss_ortho + self.lambda_subj * loss_subj
+        if current_step is not None:
+            eff_ortho, eff_subj = compute_loss_weights(
+                self.lambda_ortho,
+                self.lambda_subj,
+                current_step,
+                total_steps=self.total_steps,
+                ortho_warmup_steps=self.ortho_warmup_steps,
+                anti_collapse_start_ratio=self.anti_collapse_start_ratio,
+                anti_collapse_max_scale=self.anti_collapse_max_scale,
+            )
+        else:
+            eff_ortho, eff_subj = self.lambda_ortho, self.lambda_subj
+        total_loss = loss_ntp + eff_ortho * loss_ortho + eff_subj * loss_subj
         return {
             "loss": total_loss,
             "loss_ntp": loss_ntp.detach(),

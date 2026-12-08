@@ -80,3 +80,36 @@ class AsymmetricJapaneseRoPE(nn.Module):
         q_s, k_s = _apply_rope(q_s, k_s, token_pos_ids, self.inv_freq_social)
         # V_modality uses NoPE (no positional rotation)
         return q_f, k_f, q_s, k_s, q_m, k_m
+
+
+class HybridAsymmetricRoPE(nn.Module):
+    """Hybrid 3-subspace RoPE: StandardRoPE on V_fact (token_pos, theta=10k), Asymmetric on V_social/NoPE on V_modality."""
+
+    def __init__(
+        self,
+        head_dim: int,
+        theta_fact_sym: float = 10_000.0,
+        theta_social: float = 50_000.0,
+    ) -> None:
+        super().__init__()
+        if head_dim % 2 != 0:
+            raise ValueError(f"head_dim must be even for RoPE, got {head_dim}")
+        dim_indices = torch.arange(0, head_dim, 2, dtype=torch.float32) / head_dim
+        self.register_buffer("inv_freq_fact", 1.0 / (theta_fact_sym ** dim_indices), persistent=False)
+        self.register_buffer("inv_freq_social", 1.0 / (theta_social ** dim_indices), persistent=False)
+
+    def forward(
+        self,
+        q_f: torch.Tensor,
+        k_f: torch.Tensor,
+        q_s: torch.Tensor,
+        k_s: torch.Tensor,
+        q_m: torch.Tensor,
+        k_m: torch.Tensor,
+        token_pos_ids: torch.Tensor,
+        clause_span_ids: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        del clause_span_ids  # V_fact uses token-level standard RoPE for lexical PPL
+        q_f, k_f = _apply_rope(q_f, k_f, token_pos_ids, self.inv_freq_fact)
+        q_s, k_s = _apply_rope(q_s, k_s, token_pos_ids, self.inv_freq_social)
+        return q_f, k_f, q_s, k_s, q_m, k_m

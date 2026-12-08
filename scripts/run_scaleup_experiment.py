@@ -462,6 +462,7 @@ def generate_scaleup_plot(
 
     styles = {
         "full": {"label": "Full Proposed", "color": "#1f77b4", "marker": "o"},
+        "hybrid": {"label": "Hybrid Asymmetric RoPE", "color": "#2ca02c", "marker": "^"},
         "sym_rope": {"label": "w/o Asymmetric RoPE (sym_rope)", "color": "#d62728", "marker": "s"},
     }
 

@@ -44,6 +44,8 @@ loss:
   lambda_ortho: 0.05
   lambda_subj: 0.15
   ortho_warmup_steps: 300
+  anti_collapse_start_ratio: 0.6
+  anti_collapse_max_scale: 2.0
 training:
   micro_batch_size: 4
   grad_accum_steps: 8

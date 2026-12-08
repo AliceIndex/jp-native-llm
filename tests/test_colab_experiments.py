@@ -98,7 +98,7 @@ def test_checkpoint_latest_save_and_resume(tmp_path: Path) -> None:
     sched2 = build_cosine_warmup_scheduler(opt2, total_steps=20, warmup_ratio=0.1)
     scaler2 = _create_grad_scaler(enabled=False)
 
-    step2, loaded_hist = load_latest_checkpoint(
+    step2, loaded_hist, _, _ = load_latest_checkpoint(
         ckpt_path, model2, opt2, sched2, scaler2, torch.device("cpu")
     )
     assert step2 == 3

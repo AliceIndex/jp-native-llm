@@ -100,6 +100,37 @@ def load_fixed_tokenizer(cfg: Dict[str, Any]) -> ProposedIMETokenizer:
     )
 
 
+def compute_composite_score(zp_acc: float, disentanglement_gap: float) -> float:
+    """Compute composite selection score balancing zero-pronoun accuracy and subspace separation."""
+    return float(zp_acc) + 5.0 * float(disentanglement_gap)
+
+
+def save_best_checkpoint(
+    cond_ckpt_dir: Path,
+    condition_key: str,
+    step: int,
+    score: float,
+    model: ProposedJapaneseLM,
+    metrics_row: Dict[str, Any],
+    cfg: Dict[str, Any],
+) -> Path:
+    """Save checkpoint_best.pt when a new highest composite score is achieved."""
+    cond_ckpt_dir.mkdir(parents=True, exist_ok=True)
+    ckpt_path = cond_ckpt_dir / "checkpoint_best.pt"
+    torch.save(
+        {
+            "condition": condition_key,
+            "step": step,
+            "composite_score": score,
+            "model_state_dict": model.state_dict(),
+            "metrics": metrics_row,
+            "config": cfg,
+        },
+        ckpt_path,
+    )
+    return ckpt_path
+
+
 def save_latest_checkpoint(
     cond_ckpt_dir: Path,
     condition_key: str,
@@ -110,6 +141,8 @@ def save_latest_checkpoint(
     scaler: Any,
     metrics_history: Dict[str, List[Dict[str, Any]]],
     cfg: Dict[str, Any],
+    best_score: float = float("-inf"),
+    best_step: int = 0,
 ) -> Path:
     """Save checkpoint_latest.pt with full training state and evaluation history."""
     cond_ckpt_dir.mkdir(parents=True, exist_ok=True)
@@ -124,6 +157,8 @@ def save_latest_checkpoint(
             "scaler_state_dict": scaler.state_dict() if scaler is not None else None,
             "rng_state": _capture_rng_state(),
             "metrics_history": metrics_history,
+            "best_score": best_score,
+            "best_step": best_step,
             "config": cfg,
         },
         ckpt_path,
@@ -138,7 +173,7 @@ def load_latest_checkpoint(
     scheduler: torch.optim.lr_scheduler.LRScheduler,
     scaler: Any,
     device: torch.device,
-) -> Tuple[int, Dict[str, List[Dict[str, Any]]]]:
+) -> Tuple[int, Dict[str, List[Dict[str, Any]]], float, int]:
     """Restore model, optimizer, scheduler, scaler, RNG state, and history from checkpoint_latest.pt."""
     ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
     model.load_state_dict(ckpt["model_state_dict"])
@@ -148,22 +183,44 @@ def load_latest_checkpoint(
     if scaler is not None and ckpt.get("scaler_state_dict") is not None:
         scaler.load_state_dict(ckpt["scaler_state_dict"])
     _restore_rng_state(ckpt.get("rng_state"))
-    return int(ckpt["step"]), ckpt.get("metrics_history", {})
+    return (
+        int(ckpt["step"]),
+        ckpt.get("metrics_history", {}),
+        float(ckpt.get("best_score", float("-inf"))),
+        int(ckpt.get("best_step", 0)),
+    )
 
 
-def _build_ablation_condition(key: str) -> AblationCondition:
+def _resolve_condition_spec(key: str) -> Tuple[AblationCondition, str]:
     for cond in ABLATION_CONDITIONS:
         if cond.key == key:
-            return cond
+            rope_mode = "asymmetric" if cond.use_asymmetric_rope else "symmetric"
+            return cond, rope_mode
+    if key == "hybrid":
+        return (
+            AblationCondition(
+                key="hybrid",
+                label="Hybrid Asymmetric RoPE (`hybrid`)",
+                description="V_fact=StandardRoPE, V_social=AsymmetricRoPE, V_modality=NoPE",
+                use_ortho_reg=True,
+                use_asymmetric_rope=True,
+                use_pointer_copy=True,
+            ),
+            "hybrid",
+        )
     if key in SCALEUP_CONDITIONS:
         sc = SCALEUP_CONDITIONS[key]
-        return AblationCondition(
-            key=sc.key,
-            label=sc.label,
-            description=sc.label,
-            use_ortho_reg=sc.use_ortho_reg,
-            use_asymmetric_rope=sc.use_asymmetric_rope,
-            use_pointer_copy=sc.use_pointer_copy,
+        rope_mode = "asymmetric" if sc.use_asymmetric_rope else "symmetric"
+        return (
+            AblationCondition(
+                key=sc.key,
+                label=sc.label,
+                description=sc.label,
+                use_ortho_reg=sc.use_ortho_reg,
+                use_asymmetric_rope=sc.use_asymmetric_rope,
+                use_pointer_copy=sc.use_pointer_copy,
+            ),
+            rope_mode,
         )
     raise ValueError(f"Unknown condition key: {key!r}")
 
@@ -420,7 +477,7 @@ def run_scaleup_mode(
     vocab_size = tokenizer.vocab_size
 
     for key in condition_keys:
-        cond = _build_ablation_condition(key)
+        cond, rope_mode = _resolve_condition_spec(key)
         cond_ckpt_dir = ckpt_root / cond.key
         latest_ckpt = cond_ckpt_dir / "checkpoint_latest.pt"
 
@@ -429,7 +486,7 @@ def run_scaleup_mode(
             print(f"[scaleup] Skipping already-completed condition: {cond.key} (step={existing_rows[-1]['step']})")
             continue
 
-        print(f"\n=== Colab Scale-up Condition: {cond.label} ===")
+        print(f"\n=== Colab Scale-up Condition: {cond.label} (rope_mode={rope_mode}) ===")
         set_seed(seed)
         model = ProposedJapaneseLM(
             vocab_size=vocab_size,
@@ -445,6 +502,7 @@ def run_scaleup_mode(
             use_ortho_reg=cond.use_ortho_reg,
             use_asymmetric_rope=cond.use_asymmetric_rope,
             use_pointer_copy=cond.use_pointer_copy,
+            rope_mode=rope_mode,
         ).to(device)
         criterion = JapaneseCompositeLoss(
             vocab_size=vocab_size,
@@ -453,6 +511,9 @@ def run_scaleup_mode(
             lambda_subj=float(loss_cfg["lambda_subj"]),
             use_ortho_reg=cond.use_ortho_reg,
             ortho_warmup_steps=ortho_warmup_steps,
+            total_steps=steps,
+            anti_collapse_start_ratio=float(loss_cfg.get("anti_collapse_start_ratio", 0.6)),
+            anti_collapse_max_scale=float(loss_cfg.get("anti_collapse_max_scale", 1.0)),
         ).to(device)
         params = [p for p in model.parameters() if p.requires_grad]
         optimizer = torch.optim.AdamW(
@@ -462,13 +523,15 @@ def run_scaleup_mode(
         scaler = _create_grad_scaler(enabled=amp_cfg.use_scaler)
 
         start_step = 0
+        best_score = float("-inf")
+        best_step = 0
         if resume and latest_ckpt.exists():
-            start_step, loaded_hist = load_latest_checkpoint(
+            start_step, loaded_hist, best_score, best_step = load_latest_checkpoint(
                 latest_ckpt, model, optimizer, scheduler, scaler, device
             )
             if loaded_hist:
                 history.update(loaded_hist)
-            print(f"[{cond.key}] Resumed from {latest_ckpt} at step {start_step}/{steps}")
+            print(f"[{cond.key}] Resumed from {latest_ckpt} at step {start_step}/{steps} (best_step={best_step})")
         else:
             history[cond.key] = []
 
@@ -533,9 +596,33 @@ def run_scaleup_mode(
                     f"gap={row['disentanglement_gap']:.4f}"
                 )
 
+                score_now = compute_composite_score(
+                    row["zero_pronoun_accuracy"], row["disentanglement_gap"]
+                )
+                if score_now > best_score:
+                    best_score = score_now
+                    best_step = step
+                    best_p = save_best_checkpoint(
+                        cond_ckpt_dir, cond.key, step, best_score, model, row, cfg
+                    )
+                    print(
+                        f"[{cond.key}] New best checkpoint at step={step} "
+                        f"(score={best_score:.4f}) -> {best_p}"
+                    )
+
             if step % save_interval == 0 or step == steps:
                 ckpt_p = save_latest_checkpoint(
-                    cond_ckpt_dir, cond.key, step, model, optimizer, scheduler, scaler, history, cfg
+                    cond_ckpt_dir,
+                    cond.key,
+                    step,
+                    model,
+                    optimizer,
+                    scheduler,
+                    scaler,
+                    history,
+                    cfg,
+                    best_score=best_score,
+                    best_step=best_step,
                 )
                 print(f"[{cond.key}] Saved checkpoint: {ckpt_p}")
 

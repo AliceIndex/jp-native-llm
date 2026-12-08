@@ -34,6 +34,7 @@ class ProposedModelConfig:
     use_ortho_reg: bool = True
     use_asymmetric_rope: bool = True
     use_pointer_copy: bool = True
+    rope_mode: Optional[str] = None
 
 
 class ProposedJapaneseBlock(nn.Module):
@@ -51,6 +52,7 @@ class ProposedJapaneseBlock(nn.Module):
         theta_social: float = 50_000.0,
         bottleneck_dim: int = 128,
         use_asymmetric_rope: bool = True,
+        rope_mode: Optional[str] = None,
     ) -> None:
         super().__init__()
         self.attn = JapanesePartitionedAttention(
@@ -62,6 +64,7 @@ class ProposedJapaneseBlock(nn.Module):
             theta_fact=theta_fact,
             theta_social=theta_social,
             use_asymmetric_rope=use_asymmetric_rope,
+            rope_mode=rope_mode,
         )
         self.d_fact = self.attn.d_fact
         self.d_social = self.attn.d_social
@@ -128,6 +131,7 @@ class ProposedJapaneseLM(nn.Module):
         use_ortho_reg: bool = True,
         use_asymmetric_rope: bool = True,
         use_pointer_copy: bool = True,
+        rope_mode: Optional[str] = None,
         config: Optional[ProposedModelConfig] = None,
     ) -> None:
         super().__init__()
@@ -145,12 +149,14 @@ class ProposedJapaneseLM(nn.Module):
             use_ortho_reg = config.use_ortho_reg
             use_asymmetric_rope = config.use_asymmetric_rope
             use_pointer_copy = config.use_pointer_copy
+            rope_mode = config.rope_mode
 
         self.vocab_size = vocab_size
         self.hidden_size = hidden_size
         self.use_ortho_reg = use_ortho_reg
         self.use_asymmetric_rope = use_asymmetric_rope
         self.use_pointer_copy = use_pointer_copy
+        self.rope_mode = rope_mode
 
         self.token_embed = nn.Embedding(vocab_size, hidden_size, padding_idx=PAD_ID)
         self.role_embed = nn.Embedding(256, hidden_size)
@@ -167,6 +173,7 @@ class ProposedJapaneseLM(nn.Module):
                     theta_fact=theta_fact,
                     theta_social=theta_social,
                     use_asymmetric_rope=use_asymmetric_rope,
+                    rope_mode=rope_mode,
                 )
                 for _ in range(num_layers)
             ]

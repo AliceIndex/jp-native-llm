@@ -17,7 +17,7 @@ from src.constants import (
     SUBSPACE_MODALITY,
     SUBSPACE_SOCIAL,
 )
-from src.model.rope import AsymmetricJapaneseRoPE, StandardRoPE
+from src.model.rope import AsymmetricJapaneseRoPE, HybridAsymmetricRoPE, StandardRoPE
 
 
 def build_partitioned_masks(
@@ -83,6 +83,7 @@ class JapanesePartitionedAttention(nn.Module):
         theta_fact: float = 1_000_000.0,
         theta_social: float = 50_000.0,
         use_asymmetric_rope: bool = True,
+        rope_mode: Optional[str] = None,
     ) -> None:
         super().__init__()
         if hidden_size % num_heads != 0:
@@ -110,11 +111,21 @@ class JapanesePartitionedAttention(nn.Module):
         self.k_proj = nn.Linear(hidden_size, hidden_size, bias=False)
         self.v_proj = nn.Linear(hidden_size, hidden_size, bias=False)
 
-        self.use_asymmetric_rope = use_asymmetric_rope
-        if self.use_asymmetric_rope:
+        resolved_mode = rope_mode if rope_mode is not None else ("asymmetric" if use_asymmetric_rope else "symmetric")
+        if resolved_mode not in ("asymmetric", "symmetric", "hybrid"):
+            raise ValueError(f"rope_mode must be asymmetric/symmetric/hybrid, got {resolved_mode!r}")
+        self.rope_mode = resolved_mode
+        self.use_asymmetric_rope = resolved_mode != "symmetric"
+        if resolved_mode == "asymmetric":
             self.rope: nn.Module = AsymmetricJapaneseRoPE(
                 head_dim=self.head_dim,
                 theta_fact=theta_fact,
+                theta_social=theta_social,
+            )
+        elif resolved_mode == "hybrid":
+            self.rope = HybridAsymmetricRoPE(
+                head_dim=self.head_dim,
+                theta_fact_sym=10_000.0,
                 theta_social=theta_social,
             )
         else:
