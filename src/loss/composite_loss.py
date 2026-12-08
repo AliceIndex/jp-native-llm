@@ -28,19 +28,18 @@ def compute_loss_weights(
     step: int,
     total_steps: int = 0,
     ortho_warmup_steps: int = 0,
-    anti_collapse_start_ratio: float = 0.6,
-    anti_collapse_max_scale: float = 1.0,
+    ortho_late_boost: float = 1.0,
+    subj_drop_loss_weight: float = 1.0,
+    late_start_ratio: float = 0.5,
 ) -> Tuple[float, float]:
-    """Compute effective (lambda_ortho, lambda_subj) with warmup and late-phase anti-collapse ramp."""
+    """Compute effective (lambda_ortho, lambda_subj) with warmup and late-phase ortho boost."""
     eff_ortho = compute_ortho_lambda(base_ortho, step, ortho_warmup_steps)
-    eff_subj = float(base_subj)
-    if anti_collapse_max_scale > 1.0 and total_steps > 0:
-        start_step = int(round(total_steps * anti_collapse_start_ratio))
+    eff_subj = float(base_subj) * float(subj_drop_loss_weight)
+    if ortho_late_boost > 1.0 and total_steps > 0:
+        start_step = int(round(total_steps * late_start_ratio))
         if step > start_step:
             progress = min(1.0, float(step - start_step) / float(max(1, total_steps - start_step)))
-            scale = 1.0 + (anti_collapse_max_scale - 1.0) * progress
-            eff_ortho *= scale
-            eff_subj *= scale
+            eff_ortho *= 1.0 + (float(ortho_late_boost) - 1.0) * progress
     return eff_ortho, eff_subj
 
 
@@ -56,8 +55,9 @@ class JapaneseCompositeLoss(nn.Module):
         use_ortho_reg: bool = True,
         ortho_warmup_steps: int = 0,
         total_steps: int = 0,
-        anti_collapse_start_ratio: float = 0.6,
-        anti_collapse_max_scale: float = 1.0,
+        ortho_late_boost: float = 1.0,
+        subj_drop_loss_weight: float = 1.0,
+        late_start_ratio: float = 0.5,
     ) -> None:
         super().__init__()
         self.vocab_size = vocab_size
@@ -67,8 +67,9 @@ class JapaneseCompositeLoss(nn.Module):
         self.use_ortho_reg = use_ortho_reg
         self.ortho_warmup_steps = ortho_warmup_steps
         self.total_steps = total_steps
-        self.anti_collapse_start_ratio = anti_collapse_start_ratio
-        self.anti_collapse_max_scale = anti_collapse_max_scale
+        self.ortho_late_boost = ortho_late_boost
+        self.subj_drop_loss_weight = subj_drop_loss_weight
+        self.late_start_ratio = late_start_ratio
 
         self.d_fact = hidden_size // 2
         self.d_social = hidden_size // 4
@@ -146,11 +147,13 @@ class JapaneseCompositeLoss(nn.Module):
                 current_step,
                 total_steps=self.total_steps,
                 ortho_warmup_steps=self.ortho_warmup_steps,
-                anti_collapse_start_ratio=self.anti_collapse_start_ratio,
-                anti_collapse_max_scale=self.anti_collapse_max_scale,
+                ortho_late_boost=self.ortho_late_boost,
+                subj_drop_loss_weight=self.subj_drop_loss_weight,
+                late_start_ratio=self.late_start_ratio,
             )
         else:
-            eff_ortho, eff_subj = self.lambda_ortho, self.lambda_subj
+            eff_ortho = self.lambda_ortho
+            eff_subj = self.lambda_subj * self.subj_drop_loss_weight
         total_loss = loss_ntp + eff_ortho * loss_ortho + eff_subj * loss_subj
         return {
             "loss": total_loss,

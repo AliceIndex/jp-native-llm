@@ -37,6 +37,7 @@ model:
   modality_ratio: 0.25
   theta_fact: 1000000.0
   theta_social: 50000.0
+  rope_mode: "asymmetric"
   use_ortho_reg: true
   use_asymmetric_rope: true
   use_pointer_copy: true
@@ -44,8 +45,8 @@ loss:
   lambda_ortho: 0.05
   lambda_subj: 0.15
   ortho_warmup_steps: 300
-  anti_collapse_start_ratio: 0.6
-  anti_collapse_max_scale: 2.0
+  ortho_late_boost: 1.5
+  subj_drop_loss_weight: 1.5
 training:
   micro_batch_size: 4
   grad_accum_steps: 8

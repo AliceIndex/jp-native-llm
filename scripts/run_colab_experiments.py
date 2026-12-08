@@ -101,8 +101,8 @@ def load_fixed_tokenizer(cfg: Dict[str, Any]) -> ProposedIMETokenizer:
 
 
 def compute_composite_score(zp_acc: float, disentanglement_gap: float) -> float:
-    """Compute composite selection score balancing zero-pronoun accuracy and subspace separation."""
-    return float(zp_acc) + 5.0 * float(disentanglement_gap)
+    """Compute composite selection score (zp_acc priority + disentanglement_gap tiebreak)."""
+    return float(zp_acc) * 100.0 + float(disentanglement_gap)
 
 
 def save_best_checkpoint(
@@ -345,6 +345,9 @@ def run_ablation_mode(
             lambda_subj=float(loss_cfg["lambda_subj"]),
             use_ortho_reg=cond.use_ortho_reg,
             ortho_warmup_steps=ortho_warmup_steps,
+            total_steps=steps,
+            ortho_late_boost=float(loss_cfg.get("ortho_late_boost", 1.0)),
+            subj_drop_loss_weight=float(loss_cfg.get("subj_drop_loss_weight", 1.0)),
         ).to(device)
 
         params = [p for p in model.parameters() if p.requires_grad]
@@ -512,8 +515,8 @@ def run_scaleup_mode(
             use_ortho_reg=cond.use_ortho_reg,
             ortho_warmup_steps=ortho_warmup_steps,
             total_steps=steps,
-            anti_collapse_start_ratio=float(loss_cfg.get("anti_collapse_start_ratio", 0.6)),
-            anti_collapse_max_scale=float(loss_cfg.get("anti_collapse_max_scale", 1.0)),
+            ortho_late_boost=float(loss_cfg.get("ortho_late_boost", 1.0)),
+            subj_drop_loss_weight=float(loss_cfg.get("subj_drop_loss_weight", 1.0)),
         ).to(device)
         params = [p for p in model.parameters() if p.requires_grad]
         optimizer = torch.optim.AdamW(

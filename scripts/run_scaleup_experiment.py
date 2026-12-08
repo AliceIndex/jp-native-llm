@@ -59,6 +59,13 @@ CONDITIONS: Dict[str, ScaleupCondition] = {
         use_asymmetric_rope=True,
         use_pointer_copy=True,
     ),
+    "hybrid": ScaleupCondition(
+        key="hybrid",
+        label="Hybrid Asymmetric RoPE (`hybrid`)",
+        use_ortho_reg=True,
+        use_asymmetric_rope=True,
+        use_pointer_copy=True,
+    ),
     "sym_rope": ScaleupCondition(
         key="sym_rope",
         label="w/o Asymmetric RoPE (`sym_rope`)",
@@ -577,13 +584,18 @@ def generate_scaleup_report(
         "",
         "---",
         "",
-        "## 1. 最終ステップ比較サマリー",
+        "## 1. 最終ステップ & ベストステップ比較サマリー",
         "",
-        "| 条件名 | Step | `val_ppl` | `val_bpc` | `zero_pronoun_accuracy` | `zero_pronoun_seq_accuracy` | `disentanglement_gap` |",
+        "### 1.1 最終ステップのスコア",
+        "",
+        "| 条件名 | Final Step | `val_ppl` | `val_bpc` | `zero_pronoun_accuracy` | `zero_pronoun_seq_accuracy` | `disentanglement_gap` |",
         "| :--- | :---: | :---: | :---: | :---: | :---: | :---: |",
     ]
 
-    for key in ("full", "sym_rope"):
+    ordered_keys = [k for k in ("full", "hybrid", "sym_rope") if k in history] + [
+        k for k in history if k not in ("full", "hybrid", "sym_rope")
+    ]
+    for key in ordered_keys:
         rows = history.get(key, [])
         if not rows:
             continue
@@ -593,6 +605,28 @@ def generate_scaleup_report(
             f"| **{label}** | {last['step']} | {last['val_ppl']:.2f} | {last['val_bpc']:.4f} | "
             f"{last['zero_pronoun_accuracy']:.4f} | {last['zero_pronoun_seq_accuracy']:.4f} | "
             f"{last['disentanglement_gap']:.4f} |"
+        )
+
+    lines.extend(
+        [
+            "",
+            "### 1.2 ベストステップのスコア（`checkpoint_best.pt`：`zp_acc` 優先＋`disentanglement_gap` タイブレーク）",
+            "",
+            "| 条件名 | Best Step | `val_ppl` | `val_bpc` | `zero_pronoun_accuracy` | `zero_pronoun_seq_accuracy` | `disentanglement_gap` |",
+            "| :--- | :---: | :---: | :---: | :---: | :---: | :---: |",
+        ]
+    )
+
+    for key in ordered_keys:
+        rows = history.get(key, [])
+        if not rows:
+            continue
+        best = max(rows, key=lambda r: (r["zero_pronoun_accuracy"], r["disentanglement_gap"]))
+        label = CONDITIONS[key].label if key in CONDITIONS else key
+        lines.append(
+            f"| **{label}** | {best['step']} | {best['val_ppl']:.2f} | {best['val_bpc']:.4f} | "
+            f"{best['zero_pronoun_accuracy']:.4f} | {best['zero_pronoun_seq_accuracy']:.4f} | "
+            f"{best['disentanglement_gap']:.4f} |"
         )
 
     lines.extend(["", "---", "", "## 2. 収束逆転（Crossover）自動判定", ""])
@@ -636,7 +670,7 @@ def generate_scaleup_report(
         ]
     )
 
-    for key in ("full", "sym_rope"):
+    for key in ordered_keys:
         for r in history.get(key, []):
             lines.append(
                 f"| `{key}` | {r['step']} | {r['lr']:.2e} | {r['train_loss']:.4f} | "
