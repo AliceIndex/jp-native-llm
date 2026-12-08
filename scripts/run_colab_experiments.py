@@ -1,4 +1,4 @@
-"""Unified Google Colab (L4/A100) experiment runner for ablation and scale-up studies."""
+"""Unified Google Colab (L4/A100) experiment runner with pre-tokenized cache & GPU optimizations."""
 
 import argparse
 from datetime import datetime
@@ -16,7 +16,6 @@ from scripts.eval_zero_pronoun import eval_proposed, load_benchmark_data
 from scripts.run_ablation import (
     ABLATION_CONDITIONS,
     AblationCondition,
-    _prepare_corpus_slice,
     save_ablation_outputs,
 )
 from scripts.run_scaleup_experiment import (
@@ -32,11 +31,11 @@ from scripts.run_scaleup_experiment import (
     save_metrics_history,
     select_amp_config,
 )
-from scripts.train_compare import (
-    evaluate_proposed,
-    load_config,
-    set_seed,
-    stream_texts,
+from scripts.train_compare import load_config, set_seed
+from src.data.pretokenized_cache import (
+    PretokenizedDatasetCache,
+    build_or_load_pretokenized_cache,
+    evaluate_cached_val,
 )
 from src.loss.composite_loss import JapaneseCompositeLoss
 from src.model.proposed_lm import ProposedJapaneseLM
@@ -50,7 +49,7 @@ def select_batch_preset(
     grad_accum_override: Optional[int] = None,
     vram_gb_override: Optional[float] = None,
 ) -> Tuple[int, int, str]:
-    """Select (micro_batch_size, grad_accum_steps, preset_label) based on GPU VRAM."""
+    """Select (micro_batch_size, grad_accum_steps, preset_label) preserving effective_batch_size."""
     if micro_batch_size_override is not None and grad_accum_override is not None:
         return (
             int(micro_batch_size_override),
@@ -169,9 +168,64 @@ def _build_ablation_condition(key: str) -> AblationCondition:
     raise ValueError(f"Unknown condition key: {key!r}")
 
 
+def _train_step_cached(
+    model: ProposedJapaneseLM,
+    criterion: JapaneseCompositeLoss,
+    optimizer: torch.optim.Optimizer,
+    scheduler: torch.optim.lr_scheduler.LRScheduler,
+    scaler: Any,
+    params: List[torch.nn.Parameter],
+    cache: PretokenizedDatasetCache,
+    doc_cursor: int,
+    micro_bs: int,
+    accum_steps: int,
+    step: int,
+    grad_clip: float,
+    device: torch.device,
+    amp_cfg: AmpConfig,
+) -> Tuple[torch.Tensor, int]:
+    """Execute one optimizer step over pre-tokenized cache without CPU-GPU sync."""
+    optimizer.zero_grad(set_to_none=True)
+    step_loss_tensor = torch.zeros((), device=device, dtype=torch.float32)
+
+    for _ in range(accum_steps):
+        batch, doc_cursor = cache.get_train_batch(doc_cursor, micro_bs, device)
+        with torch.amp.autocast(
+            device.type, dtype=amp_cfg.dtype, enabled=(amp_cfg.enabled and device.type == "cuda")
+        ):
+            out = model(batch)
+            loss_dict = criterion(
+                out.logits,
+                out.hidden_states,
+                batch.input_ids,
+                subj_target_ids=batch.subj_targets,
+                subj_logits=out.subj_logits,
+                current_step=step,
+            )
+            loss = loss_dict["loss"] / accum_steps
+
+        if amp_cfg.use_scaler:
+            scaler.scale(loss).backward()
+        else:
+            loss.backward()
+        step_loss_tensor = step_loss_tensor + loss.detach()
+
+    if amp_cfg.use_scaler:
+        scaler.unscale_(optimizer)
+        torch.nn.utils.clip_grad_norm_(params, grad_clip)
+        scaler.step(optimizer)
+        scaler.update()
+    else:
+        torch.nn.utils.clip_grad_norm_(params, grad_clip)
+        optimizer.step()
+    scheduler.step()
+    return step_loss_tensor, doc_cursor
+
+
 def run_ablation_mode(
     cfg: Dict[str, Any],
     tokenizer: ProposedIMETokenizer,
+    cache: PretokenizedDatasetCache,
     steps: int,
     seed: int,
     micro_bs: int,
@@ -187,7 +241,7 @@ def run_ablation_mode(
     benchmark_path: str,
     resume: bool,
 ) -> None:
-    """Run 4-way ablation with fixed vocab, ortho warmup, and per-condition resume."""
+    """Run 4-way ablation sharing the pre-tokenized cache across all conditions."""
     progress_path = ckpt_root / "ablation_progress.json"
     completed_by_key: Dict[str, Dict[str, Any]] = {}
     if resume and progress_path.exists():
@@ -195,16 +249,12 @@ def run_ablation_mode(
         for row in saved.get("results", []):
             completed_by_key[row["key"]] = row
 
-    val_texts, _, train_docs = _prepare_corpus_slice(
-        cfg, steps=steps, micro_bs=micro_bs, accum_steps=accum_steps, warmup_limit=0
-    )
     zp_cases, nc_pairs, bench_src = load_benchmark_data(benchmark_path)
-
     model_cfg = cfg["model"]
     loss_cfg = cfg["loss"]
     train_cfg = cfg["training"]
     hidden_size = int(model_cfg["hidden_size"])
-    max_seq_len = int(model_cfg["max_seq_len"])
+    grad_clip = float(train_cfg["grad_clip"])
     vocab_size = tokenizer.vocab_size
 
     results: List[Dict[str, Any]] = []
@@ -251,58 +301,35 @@ def run_ablation_mode(
         start_time = time.time()
         model.train()
         doc_cursor = 0
-        num_docs = len(train_docs)
-        final_train_loss = 0.0
+        last_loss_tensor = torch.zeros((), device=device, dtype=torch.float32)
 
         for step in range(1, steps + 1):
-            optimizer.zero_grad(set_to_none=True)
-            step_loss = 0.0
-            for _ in range(accum_steps):
-                batch_texts = []
-                for _ in range(micro_bs):
-                    batch_texts.append(train_docs[doc_cursor % num_docs])
-                    doc_cursor += 1
-                with torch.autocast(
-                    device_type=device.type, dtype=amp_cfg.dtype, enabled=amp_cfg.enabled
-                ):
-                    batch = tokenizer.batch_encode(
-                        batch_texts, max_len=max_seq_len, device=device, is_training=True
-                    )
-                    out = model(batch)
-                    loss_dict = criterion(
-                        out.logits,
-                        out.hidden_states,
-                        batch.input_ids,
-                        subj_target_ids=batch.subj_targets,
-                        subj_logits=out.subj_logits,
-                        current_step=step,
-                    )
-                    loss = loss_dict["loss"] / accum_steps
-                if amp_cfg.use_scaler:
-                    scaler.scale(loss).backward()
-                else:
-                    loss.backward()
-                step_loss += float(loss.item())
-
-            if amp_cfg.use_scaler:
-                scaler.unscale_(optimizer)
-                torch.nn.utils.clip_grad_norm_(params, float(train_cfg["grad_clip"]))
-                scaler.step(optimizer)
-                scaler.update()
-            else:
-                torch.nn.utils.clip_grad_norm_(params, float(train_cfg["grad_clip"]))
-                optimizer.step()
-            scheduler.step()
-            final_train_loss = step_loss
-
+            last_loss_tensor, doc_cursor = _train_step_cached(
+                model,
+                criterion,
+                optimizer,
+                scheduler,
+                scaler,
+                params,
+                cache,
+                doc_cursor,
+                micro_bs,
+                accum_steps,
+                step,
+                grad_clip,
+                device,
+                amp_cfg,
+            )
             if step % log_interval == 0 or step == steps:
+                elapsed = time.time() - start_time
                 print(
-                    f"[{cond.key}] step={step}/{steps} train_loss={final_train_loss:.4f} "
-                    f"elapsed={time.time() - start_time:.1f}s"
+                    f"[{cond.key}] step={step}/{steps} train_loss={float(last_loss_tensor.item()):.4f} "
+                    f"({elapsed / step:.2f}s/step)"
                 )
 
-        val_loss, val_bpc = evaluate_proposed(
-            model, tokenizer, val_texts, max_seq_len, micro_bs, device
+        final_train_loss = float(last_loss_tensor.item())
+        val_loss, val_bpc = evaluate_cached_val(
+            model, cache, micro_bs, device, amp_dtype=amp_cfg.dtype, amp_enabled=amp_cfg.enabled
         )
         eval_metrics = eval_proposed(model, tokenizer, zp_cases, nc_pairs, device)
         row = {
@@ -361,6 +388,7 @@ def run_ablation_mode(
 def run_scaleup_mode(
     cfg: Dict[str, Any],
     tokenizer: ProposedIMETokenizer,
+    cache: PretokenizedDatasetCache,
     condition_keys: List[str],
     steps: int,
     eval_interval: int,
@@ -379,7 +407,7 @@ def run_scaleup_mode(
     benchmark_path: str,
     resume: bool,
 ) -> None:
-    """Run scale-up comparison with checkpoint_latest.pt resume and curve plotting."""
+    """Run scale-up comparison using pre-tokenized cache and checkpoint_latest.pt resume."""
     history_path = ckpt_root / "metrics_history.json"
     history = load_metrics_history(history_path) if resume else {}
     zp_cases, nc_pairs, bench_src = load_benchmark_data(benchmark_path)
@@ -388,7 +416,7 @@ def run_scaleup_mode(
     loss_cfg = cfg["loss"]
     train_cfg = cfg["training"]
     hidden_size = int(model_cfg["hidden_size"])
-    max_seq_len = int(model_cfg["max_seq_len"])
+    grad_clip = float(train_cfg["grad_clip"])
     vocab_size = tokenizer.vocab_size
 
     for key in condition_keys:
@@ -403,9 +431,6 @@ def run_scaleup_mode(
 
         print(f"\n=== Colab Scale-up Condition: {cond.label} ===")
         set_seed(seed)
-        val_texts, train_stream = stream_texts(cfg)
-        train_iter = iter(train_stream)
-
         model = ProposedJapaneseLM(
             vocab_size=vocab_size,
             hidden_size=hidden_size,
@@ -444,70 +469,45 @@ def run_scaleup_mode(
             if loaded_hist:
                 history.update(loaded_hist)
             print(f"[{cond.key}] Resumed from {latest_ckpt} at step {start_step}/{steps}")
-            for _ in range(start_step * accum_steps * micro_bs):
-                if next(train_iter, None) is None:
-                    break
         else:
             history[cond.key] = []
 
         cond_history = [r for r in history.get(cond.key, []) if int(r["step"]) <= start_step]
         history[cond.key] = cond_history
+        doc_cursor = (start_step * accum_steps * micro_bs) % max(cache.num_train_docs, 1)
 
         start_time = time.time()
         model.train()
 
         for step in range(start_step + 1, steps + 1):
-            optimizer.zero_grad(set_to_none=True)
-            step_loss = 0.0
-            for _ in range(accum_steps):
-                batch_texts = []
-                for _ in range(micro_bs):
-                    doc = next(train_iter, None)
-                    if doc is None:
-                        _, train_stream = stream_texts(cfg)
-                        train_iter = iter(train_stream)
-                        doc = next(train_iter)
-                    batch_texts.append(doc)
-                with torch.autocast(
-                    device_type=device.type, dtype=amp_cfg.dtype, enabled=amp_cfg.enabled
-                ):
-                    batch = tokenizer.batch_encode(
-                        batch_texts, max_len=max_seq_len, device=device, is_training=True
-                    )
-                    out = model(batch)
-                    loss_dict = criterion(
-                        out.logits,
-                        out.hidden_states,
-                        batch.input_ids,
-                        subj_target_ids=batch.subj_targets,
-                        subj_logits=out.subj_logits,
-                        current_step=step,
-                    )
-                    loss = loss_dict["loss"] / accum_steps
-                if amp_cfg.use_scaler:
-                    scaler.scale(loss).backward()
-                else:
-                    loss.backward()
-                step_loss += float(loss.item())
-
-            if amp_cfg.use_scaler:
-                scaler.unscale_(optimizer)
-                torch.nn.utils.clip_grad_norm_(params, float(train_cfg["grad_clip"]))
-                scaler.step(optimizer)
-                scaler.update()
-            else:
-                torch.nn.utils.clip_grad_norm_(params, float(train_cfg["grad_clip"]))
-                optimizer.step()
-            scheduler.step()
+            step_loss_tensor, doc_cursor = _train_step_cached(
+                model,
+                criterion,
+                optimizer,
+                scheduler,
+                scaler,
+                params,
+                cache,
+                doc_cursor,
+                micro_bs,
+                accum_steps,
+                step,
+                grad_clip,
+                device,
+                amp_cfg,
+            )
 
             if step % eval_interval == 0 or step == steps:
-                val_loss, val_bpc = evaluate_proposed(
-                    model, tokenizer, val_texts, max_seq_len, micro_bs, device
+                step_loss = float(step_loss_tensor.item())
+                val_loss, val_bpc = evaluate_cached_val(
+                    model, cache, micro_bs, device, amp_dtype=amp_cfg.dtype, amp_enabled=amp_cfg.enabled
                 )
                 eval_metrics = eval_proposed(model, tokenizer, zp_cases, nc_pairs, device)
                 model.train()
                 val_ppl = round(math.exp(min(val_loss, 20.0)), 4)
                 lr_now = float(optimizer.param_groups[0]["lr"])
+                elapsed = round(time.time() - start_time, 2)
+                steps_done = max(step - start_step, 1)
                 row = {
                     "condition": cond.key,
                     "step": step,
@@ -521,14 +521,14 @@ def run_scaleup_mode(
                     "sim_v_fact": float(eval_metrics["sim_v_fact"]),
                     "sim_v_social_modality": float(eval_metrics["sim_v_social_modality"]),
                     "disentanglement_gap": float(eval_metrics["disentanglement_gap"]),
-                    "elapsed_sec": round(time.time() - start_time, 2),
+                    "elapsed_sec": elapsed,
                 }
                 cond_history.append(row)
                 history[cond.key] = cond_history
                 save_metrics_history(history_path, history)
                 print(
-                    f"[{cond.key}] step={step}/{steps} lr={lr_now:.2e} "
-                    f"train_loss={step_loss:.4f} val_ppl={val_ppl:.2f} "
+                    f"[{cond.key}] step={step}/{steps} ({elapsed / steps_done:.2f}s/step) "
+                    f"lr={lr_now:.2e} train_loss={step_loss:.4f} val_ppl={val_ppl:.2f} "
                     f"zp_acc={row['zero_pronoun_accuracy']:.4f} "
                     f"gap={row['disentanglement_gap']:.4f}"
                 )
@@ -575,10 +575,12 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--micro_batch_size", type=int, default=None)
     parser.add_argument("--grad_accum_steps", type=int, default=None)
-    parser.add_argument("--effective_batch_size", type=int, default=32)
+    parser.add_argument("--effective_batch_size", type=int, default=None)
     parser.add_argument("--warmup_ratio", type=float, default=0.08)
     parser.add_argument("--ortho_warmup_steps", type=int, default=None)
     parser.add_argument("--output_dir", type=str, default=None)
+    parser.add_argument("--cache_dir", type=str, default=None)
+    parser.add_argument("--num_workers", type=int, default=None)
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--auto_resume", action="store_true")
     parser.add_argument("--config", type=str, default="configs/proposed_135m.yaml")
@@ -589,17 +591,21 @@ def main() -> None:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     device_name = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "CPU"
     amp_cfg = select_amp_config(device)
+
+    cfg = load_config(args.config)
+    cfg["seed"] = int(args.seed)
+    train_cfg = cfg["training"]
+    config_eff_bs = int(train_cfg["micro_batch_size"]) * int(train_cfg["grad_accum_steps"])
+    eff_bs = int(args.effective_batch_size) if args.effective_batch_size is not None else config_eff_bs
+
     micro_bs, accum_steps, batch_preset = select_batch_preset(
         device,
-        effective_batch_size=args.effective_batch_size,
+        effective_batch_size=eff_bs,
         micro_batch_size_override=args.micro_batch_size,
         grad_accum_override=args.grad_accum_steps,
     )
 
-    cfg = load_config(args.config)
-    cfg["seed"] = int(args.seed)
     tokenizer = load_fixed_tokenizer(cfg)
-
     steps = args.steps if args.steps is not None else (500 if args.mode == "ablation" else 2500)
     ortho_warmup = (
         int(args.ortho_warmup_steps)
@@ -609,29 +615,41 @@ def main() -> None:
     resume = bool(args.resume or args.auto_resume)
 
     print(
-        f"[colab] mode={args.mode} | device={device_name} | amp={amp_cfg.label} | "
-        f"batch={micro_bs}x{accum_steps} ({batch_preset}) | vocab={tokenizer.vocab_size} | "
-        f"ortho_warmup={ortho_warmup}"
+        f"[colab] mode={args.mode} | device={device_name} | dtype={amp_cfg.dtype} ({amp_cfg.label}) | "
+        f"effective_batch_size={micro_bs * accum_steps} ({micro_bs}x{accum_steps}, {batch_preset}) | "
+        f"vocab={tokenizer.vocab_size} | ortho_warmup={ortho_warmup}"
     )
 
     if args.output_dir:
         out_root = Path(args.output_dir)
         ckpt_root = out_root / "checkpoints"
+        cache_dir = Path(args.cache_dir) if args.cache_dir else (out_root / "cache")
         ablation_report = out_root / "04_colab_ablation_report.md"
         ablation_json = out_root / "04_colab_ablation_results.json"
         scaleup_report = out_root / "05_colab_scaleup_report.md"
         scaleup_plot = out_root / "05_colab_scaleup_curves.png"
     else:
         ckpt_root = Path("outputs/colab_runs")
+        cache_dir = Path(args.cache_dir) if args.cache_dir else Path("outputs/pretok_cache")
         ablation_report = Path("reports/04_colab_ablation_report.md")
         ablation_json = Path("reports/04_colab_ablation_results.json")
         scaleup_report = Path("reports/05_colab_scaleup_report.md")
         scaleup_plot = Path("reports/05_colab_scaleup_curves.png")
 
+    needed_train_docs = steps * micro_bs * accum_steps
+    cache = build_or_load_pretokenized_cache(
+        cfg=cfg,
+        needed_train_docs=needed_train_docs,
+        seed=args.seed,
+        cache_dir=cache_dir,
+        num_workers=args.num_workers,
+    )
+
     if args.mode == "ablation":
         run_ablation_mode(
             cfg=cfg,
             tokenizer=tokenizer,
+            cache=cache,
             steps=steps,
             seed=args.seed,
             micro_bs=micro_bs,
@@ -652,6 +670,7 @@ def main() -> None:
         run_scaleup_mode(
             cfg=cfg,
             tokenizer=tokenizer,
+            cache=cache,
             condition_keys=cond_keys,
             steps=steps,
             eval_interval=args.eval_interval,

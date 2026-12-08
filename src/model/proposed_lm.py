@@ -258,19 +258,16 @@ class ProposedJapaneseLM(nn.Module):
         h_social = hidden_states[..., self.d_fact : self.d_fact + self.d_social]
 
         subj_mask = batch.input_ids == SUBJ_ID
-        if subj_mask.any():
-            causal_tril = torch.tril(
-                torch.ones(seq_len, seq_len, dtype=torch.bool, device=device)
-            ).unsqueeze(0)
-            same_clause = (
-                batch.clause_span_ids.unsqueeze(2) == batch.clause_span_ids.unsqueeze(1)
-            )
-            clause_subj = same_clause & subj_mask.unsqueeze(1) & causal_tril
-            weights = clause_subj.to(h_social.dtype)
-            weights = weights / weights.sum(dim=-1, keepdim=True).clamp(min=1.0)
-            same_clause_subj_h = torch.bmm(weights, h_social)
-        else:
-            same_clause_subj_h = torch.zeros_like(h_social)
+        causal_tril = torch.tril(
+            torch.ones(seq_len, seq_len, dtype=torch.bool, device=device)
+        ).unsqueeze(0)
+        same_clause = (
+            batch.clause_span_ids.unsqueeze(2) == batch.clause_span_ids.unsqueeze(1)
+        )
+        clause_subj = same_clause & subj_mask.unsqueeze(1) & causal_tril
+        weights = clause_subj.to(h_social.dtype)
+        weights = weights / weights.sum(dim=-1, keepdim=True).clamp(min=1.0)
+        same_clause_subj_h = torch.bmm(weights, h_social)
 
         subj_query = self.subj_query_proj(torch.cat([h_social, same_clause_subj_h], dim=-1))
         base_subj_logits = self.subj_predictor(subj_query)
