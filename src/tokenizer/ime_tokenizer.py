@@ -64,6 +64,10 @@ class ProposedIMETokenizer:
 
         if vocab_path is not None:
             payload = json.loads(Path(vocab_path).read_text(encoding="utf-8"))
+            if "max_vocab_size" in payload and int(payload["max_vocab_size"]) != max_vocab_size:
+                raise ValueError(
+                    f"vocab_size mismatch: expected {max_vocab_size}, got max_vocab_size={payload['max_vocab_size']} in {vocab_path!r}"
+                )
             token_to_id: Dict[str, int] = {
                 str(k): int(v) for k, v in payload["token_to_id"].items()
             }

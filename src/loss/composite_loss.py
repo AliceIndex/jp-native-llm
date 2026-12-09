@@ -58,6 +58,9 @@ class JapaneseCompositeLoss(nn.Module):
         ortho_late_boost: float = 1.0,
         subj_drop_loss_weight: float = 1.0,
         late_start_ratio: float = 0.5,
+        fact_ratio: float = 0.5,
+        social_ratio: float = 0.25,
+        modality_ratio: float = 0.25,
     ) -> None:
         super().__init__()
         self.vocab_size = vocab_size
@@ -71,9 +74,14 @@ class JapaneseCompositeLoss(nn.Module):
         self.subj_drop_loss_weight = subj_drop_loss_weight
         self.late_start_ratio = late_start_ratio
 
-        self.d_fact = hidden_size // 2
-        self.d_social = hidden_size // 4
+        self.d_fact = int(round(hidden_size * fact_ratio))
+        self.d_social = int(round(hidden_size * social_ratio))
         self.d_modality = hidden_size - self.d_fact - self.d_social
+        if self.d_fact <= 0 or self.d_social <= 0 or self.d_modality <= 0:
+            raise ValueError(
+                f"All subspace dimensions must be positive, got "
+                f"({self.d_fact}, {self.d_social}, {self.d_modality}) for hidden_size={hidden_size}"
+            )
 
         self.subj_predictor = nn.Linear(self.d_fact + self.d_social, vocab_size, bias=False)
 

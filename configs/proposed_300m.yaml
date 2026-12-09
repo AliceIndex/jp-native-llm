@@ -1,0 +1,63 @@
+experiment_name: "proposed_japanese_300m"
+seed: 42
+data:
+  datasets:
+    - name: "izumi-lab/wikipedia-ja-20230720"
+      split: "train"
+      text_column: "text"
+      prob: 0.35
+    - name: "globis-university/aozorabunko-clean"
+      split: "train"
+      text_column: "text"
+      prob: 0.25
+    - name: "izumi-lab/wikinews-ja-20230728"
+      split: "train"
+      text_column: "text"
+      prob: 0.15
+    - name: "JINIAC/real-persona-chat" # Parquet mirror of nu-dialogue/real-persona-chat
+      split: "train"
+      text_column: "conversations"
+      prob: 0.25
+  val_samples: 64
+  skip_train_samples: 200
+  max_chars_per_doc: 1200
+tokenizer:
+  type: "ime_japanese"
+  max_vocab_size: 48000
+  split_mode: "B"
+  vocab_path: "data/vocab_48k.json"
+model:
+  hidden_size: 1024
+  d_fact: 512
+  d_social: 256
+  d_modality: 256
+  num_layers: 20
+  num_heads: 16
+  ffn_size: 2816
+  max_seq_len: 512
+  fact_ratio: 0.5
+  social_ratio: 0.25
+  modality_ratio: 0.25
+  theta_fact: 1000000.0
+  theta_social: 50000.0
+  rope_mode: "hybrid"
+  use_ortho_reg: true
+  use_asymmetric_rope: true
+  use_pointer_copy: true
+  gradient_checkpointing: false
+loss:
+  lambda_ortho: 0.05
+  lambda_subj: 0.15
+  ortho_warmup_steps: 500
+  ortho_late_boost: 1.5
+  subj_drop_loss_weight: 1.5
+training:
+  micro_batch_size: 4
+  grad_accum_steps: 8
+  max_steps: 2500
+  eval_interval: 250
+  save_interval: 500
+  lr: 2.0e-4
+  weight_decay: 0.01
+  grad_clip: 1.0
+output_dir: "outputs/proposed_300m"

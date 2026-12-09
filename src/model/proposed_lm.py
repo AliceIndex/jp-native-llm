@@ -7,6 +7,7 @@ from typing import Dict, Optional, Tuple
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
 from src.constants import BOS_ID, EOS_ID, FIELD_ID, PAD_ID, SUBJ_ID
 from src.contracts import ModelInputBatch, ModelOutput
@@ -35,6 +36,7 @@ class ProposedModelConfig:
     use_asymmetric_rope: bool = True
     use_pointer_copy: bool = True
     rope_mode: Optional[str] = None
+    gradient_checkpointing: bool = False
 
 
 class ProposedJapaneseBlock(nn.Module):
@@ -132,6 +134,7 @@ class ProposedJapaneseLM(nn.Module):
         use_asymmetric_rope: bool = True,
         use_pointer_copy: bool = True,
         rope_mode: Optional[str] = None,
+        gradient_checkpointing: bool = False,
         config: Optional[ProposedModelConfig] = None,
     ) -> None:
         super().__init__()
@@ -150,6 +153,7 @@ class ProposedJapaneseLM(nn.Module):
             use_asymmetric_rope = config.use_asymmetric_rope
             use_pointer_copy = config.use_pointer_copy
             rope_mode = config.rope_mode
+            gradient_checkpointing = config.gradient_checkpointing
 
         self.vocab_size = vocab_size
         self.hidden_size = hidden_size
@@ -157,6 +161,7 @@ class ProposedJapaneseLM(nn.Module):
         self.use_asymmetric_rope = use_asymmetric_rope
         self.use_pointer_copy = use_pointer_copy
         self.rope_mode = rope_mode
+        self.gradient_checkpointing = gradient_checkpointing
 
         self.token_embed = nn.Embedding(vocab_size, hidden_size, padding_idx=PAD_ID)
         self.role_embed = nn.Embedding(256, hidden_size)
@@ -181,8 +186,14 @@ class ProposedJapaneseLM(nn.Module):
         self.final_norm = RMSNorm(hidden_size)
         self.lm_head = nn.Linear(hidden_size, vocab_size, bias=False)
         self.lm_head.weight = self.token_embed.weight
-        self.d_fact = int(hidden_size * fact_ratio)
-        self.d_social = int(hidden_size * social_ratio)
+        if len(self.layers) > 0:
+            self.d_fact = self.layers[0].attn.d_fact
+            self.d_social = self.layers[0].attn.d_social
+            self.d_modality = self.layers[0].attn.d_modality
+        else:
+            self.d_fact = int(round(hidden_size * fact_ratio))
+            self.d_social = int(round(hidden_size * social_ratio))
+            self.d_modality = hidden_size - self.d_fact - self.d_social
         self.subj_query_proj = nn.Linear(2 * self.d_social, self.d_social, bias=False)
         self.subj_key_proj = nn.Linear(self.d_social, self.d_social, bias=False)
         self.subj_predictor = nn.Linear(self.d_social, vocab_size, bias=False)
@@ -228,18 +239,37 @@ class ProposedJapaneseLM(nn.Module):
         )
 
         last_attn_weights: Optional[Dict[str, torch.Tensor]] = None
+        use_ckpt = self.gradient_checkpointing and self.training and not return_attn_weights
         for layer in self.layers:
-            x, attn_weights = layer(
-                x,
-                token_pos_ids=token_pos_ids,
-                clause_span_ids=batch.clause_span_ids,
-                fact_mask=fact_mask,
-                social_mask=social_mask,
-                modality_mask=modality_mask,
-                return_attn_weights=return_attn_weights,
-            )
-            if return_attn_weights:
-                last_attn_weights = attn_weights
+            if use_ckpt:
+                def _layer_fn(
+                    h: torch.Tensor,
+                    _layer: ProposedJapaneseBlock = layer,
+                ) -> torch.Tensor:
+                    out_h, _ = _layer(
+                        h,
+                        token_pos_ids=token_pos_ids,
+                        clause_span_ids=batch.clause_span_ids,
+                        fact_mask=fact_mask,
+                        social_mask=social_mask,
+                        modality_mask=modality_mask,
+                        return_attn_weights=False,
+                    )
+                    return out_h
+
+                x = checkpoint(_layer_fn, x, use_reentrant=False)
+            else:
+                x, attn_weights = layer(
+                    x,
+                    token_pos_ids=token_pos_ids,
+                    clause_span_ids=batch.clause_span_ids,
+                    fact_mask=fact_mask,
+                    social_mask=social_mask,
+                    modality_mask=modality_mask,
+                    return_attn_weights=return_attn_weights,
+                )
+                if return_attn_weights:
+                    last_attn_weights = attn_weights
 
         hidden_states = self.final_norm(x)
         logits = self.lm_head(hidden_states)

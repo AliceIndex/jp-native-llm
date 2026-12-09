@@ -345,7 +345,7 @@ def eval_proposed(
                 tag = "*" if c == pos_cand else " "
                 print(f"  {tag} cand={c!r:<10} split={c_toks} slot_score={sc:.4f} seq_ll={ssc:.4f}")
 
-    d_fact = model.hidden_size // 2
+    d_fact = getattr(model, "d_fact", model.hidden_size // 2)
     vecs_a: List[torch.Tensor] = []
     vecs_b: List[torch.Tensor] = []
 
@@ -410,7 +410,7 @@ def eval_baseline(
         if seq_scores[0] == max(seq_scores):
             seq_correct += 1
 
-    d_fact = model.hidden_size // 2
+    d_fact = getattr(model, "d_fact", model.hidden_size // 2)
     vecs_a: List[torch.Tensor] = []
     vecs_b: List[torch.Tensor] = []
 
@@ -478,6 +478,7 @@ def load_proposed_model(
             use_ortho_reg=bool(m_cfg.get("use_ortho_reg", True)),
             use_asymmetric_rope=bool(m_cfg.get("use_asymmetric_rope", True)),
             use_pointer_copy=bool(m_cfg.get("use_pointer_copy", True)),
+            rope_mode=m_cfg.get("rope_mode"),
         ).to(device)
         model.load_state_dict(ckpt["model_state_dict"], strict=False)
     else:

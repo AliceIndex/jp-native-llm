@@ -2,6 +2,7 @@
 
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
+import hashlib
 import math
 import os
 from pathlib import Path
@@ -134,6 +135,7 @@ class PretokenizedDatasetCache:
     val_phrase_span_ids: torch.Tensor
     val_clause_span_ids: torch.Tensor
     val_raw_char_counts: List[int]
+    metadata: Optional[Dict[str, Any]] = None
     pinned: bool = False
 
     def pin_for_cuda(self) -> None:
@@ -197,6 +199,7 @@ class PretokenizedDatasetCache:
                 "val_phrase_span_ids": self.val_phrase_span_ids,
                 "val_clause_span_ids": self.val_clause_span_ids,
                 "val_raw_char_counts": self.val_raw_char_counts,
+                "metadata": self.metadata or {},
             },
             path,
         )
@@ -217,6 +220,7 @@ class PretokenizedDatasetCache:
             val_phrase_span_ids=data["val_phrase_span_ids"],
             val_clause_span_ids=data["val_clause_span_ids"],
             val_raw_char_counts=data["val_raw_char_counts"],
+            metadata=data.get("metadata"),
         )
 
 
@@ -274,6 +278,38 @@ def evaluate_cached_val(
     return val_loss, val_bpc
 
 
+def compute_vocab_hash(vocab_path: str, length: int = 8) -> str:
+    """Return the leading hex digits of SHA-256 for a vocabulary file."""
+    path = Path(vocab_path)
+    if not path.is_file():
+        return "nofile"
+    digest = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()[:length]
+
+
+def resolve_cache_path(
+    cache_dir: Path,
+    cfg: Dict[str, Any],
+    needed_train_docs: int,
+    seed: int,
+) -> Path:
+    """Build a vocab_size-, vocab-hash-, and split_mode-isolated pre-tokenized cache file path."""
+    tok_cfg = cfg["tokenizer"]
+    model_cfg = cfg["model"]
+    max_seq_len = int(model_cfg["max_seq_len"])
+    vocab_size = int(tok_cfg["max_vocab_size"])
+    split_mode = str(tok_cfg["split_mode"])
+    vocab_path = str(tok_cfg.get("vocab_path", ""))
+    vocab_hash = compute_vocab_hash(vocab_path) if vocab_path else "nofile"
+    return cache_dir / (
+        f"pretok_v{vocab_size}_{vocab_hash}_{split_mode}"
+        f"_n{needed_train_docs}_seq{max_seq_len}_seed{seed}.pt"
+    )
+
+
 def build_or_load_pretokenized_cache(
     cfg: Dict[str, Any],
     needed_train_docs: int,
@@ -291,10 +327,26 @@ def build_or_load_pretokenized_cache(
     split_mode = str(tok_cfg["split_mode"])
     vocab_path = str(tok_cfg["vocab_path"])
 
-    cache_path = cache_dir / f"pretok_n{needed_train_docs}_seq{max_seq_len}_seed{seed}.pt"
+    cache_path = resolve_cache_path(cache_dir, cfg, needed_train_docs, seed)
     if cache_path.exists():
         print(f"[cache] Loading pre-tokenized cache: {cache_path}")
         cache = PretokenizedDatasetCache.load(cache_path)
+        if cache.metadata:
+            cached_vocab = cache.metadata.get("vocab_size")
+            cached_mode = cache.metadata.get("split_mode")
+            cached_seq = cache.metadata.get("max_seq_len")
+            if cached_vocab is not None and int(cached_vocab) != vocab_size:
+                raise ValueError(
+                    f"Cache vocab_size mismatch at {cache_path}: expected {vocab_size}, got {cached_vocab}"
+                )
+            if cached_mode is not None and str(cached_mode) != split_mode:
+                raise ValueError(
+                    f"Cache split_mode mismatch at {cache_path}: expected {split_mode}, got {cached_mode}"
+                )
+            if cached_seq is not None and int(cached_seq) != max_seq_len:
+                raise ValueError(
+                    f"Cache max_seq_len mismatch at {cache_path}: expected {max_seq_len}, got {cached_seq}"
+                )
         cache.pin_for_cuda()
         return cache
 
@@ -344,6 +396,14 @@ def build_or_load_pretokenized_cache(
         val_phrase_span_ids=val_dict["phrase_span_ids"],
         val_clause_span_ids=val_dict["clause_span_ids"],
         val_raw_char_counts=val_dict["raw_char_counts"],
+        metadata={
+            "vocab_size": vocab_size,
+            "split_mode": split_mode,
+            "vocab_path": vocab_path,
+            "max_seq_len": max_seq_len,
+            "needed_train_docs": needed_train_docs,
+            "seed": seed,
+        },
     )
     cache.save(cache_path)
     cache.pin_for_cuda()

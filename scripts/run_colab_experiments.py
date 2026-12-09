@@ -42,12 +42,27 @@ from src.model.proposed_lm import ProposedJapaneseLM
 from src.tokenizer.ime_tokenizer import ProposedIMETokenizer
 
 
+def estimate_model_params(cfg: Dict[str, Any]) -> int:
+    """Estimate parameter count from model/tokenizer config for safe VRAM batch sizing."""
+    m_cfg = cfg["model"]
+    vocab_size = int(cfg["tokenizer"]["max_vocab_size"])
+    h = int(m_cfg["hidden_size"])
+    n_layers = int(m_cfg["num_layers"])
+    ffn = int(m_cfg["ffn_size"])
+    d_social = int(m_cfg.get("d_social", round(h * float(m_cfg.get("social_ratio", 0.25)))))
+    embed = vocab_size * h + 256 * h
+    per_layer = 3 * h * h + h * h + 3 * h * ffn + 2 * h * min(128, h)
+    pointer = d_social * vocab_size + 3 * d_social * d_social
+    return embed + n_layers * per_layer + pointer
+
+
 def select_batch_preset(
     device: torch.device,
     effective_batch_size: int = 32,
     micro_batch_size_override: Optional[int] = None,
     grad_accum_override: Optional[int] = None,
     vram_gb_override: Optional[float] = None,
+    model_params: Optional[int] = None,
 ) -> Tuple[int, int, str]:
     """Select (micro_batch_size, grad_accum_steps, preset_label) preserving effective_batch_size."""
     if micro_batch_size_override is not None and grad_accum_override is not None:
@@ -64,7 +79,17 @@ def select_batch_preset(
     else:
         vram_gb = 0.0
 
-    if vram_gb >= 36.0:
+    is_large = model_params is not None and model_params >= 250_000_000
+    if is_large:
+        if vram_gb >= 70.0:
+            auto_micro, label = 16, f"A100-80GB/300M ({vram_gb:.1f}GB)"
+        elif vram_gb >= 36.0:
+            auto_micro, label = 8, f"A100-40GB/300M ({vram_gb:.1f}GB)"
+        elif vram_gb >= 20.0:
+            auto_micro, label = 4, f"L4/300M ({vram_gb:.1f}GB)"
+        else:
+            auto_micro, label = 2, f"T4/3060/CPU-300M ({vram_gb:.1f}GB)"
+    elif vram_gb >= 36.0:
         auto_micro, label = 16, f"A100/High-VRAM ({vram_gb:.1f}GB)"
     elif vram_gb >= 20.0:
         auto_micro, label = 8, f"L4/Mid-VRAM ({vram_gb:.1f}GB)"
@@ -297,6 +322,8 @@ def run_ablation_mode(
     json_path: Path,
     benchmark_path: str,
     resume: bool,
+    gradient_checkpointing: bool = False,
+    config_path: str = "configs/proposed_135m.yaml",
 ) -> None:
     """Run 4-way ablation sharing the pre-tokenized cache across all conditions."""
     progress_path = ckpt_root / "ablation_progress.json"
@@ -337,6 +364,8 @@ def run_ablation_mode(
             use_ortho_reg=cond.use_ortho_reg,
             use_asymmetric_rope=cond.use_asymmetric_rope,
             use_pointer_copy=cond.use_pointer_copy,
+            rope_mode=model_cfg.get("rope_mode") if cond.use_asymmetric_rope else "symmetric",
+            gradient_checkpointing=gradient_checkpointing,
         ).to(device)
         criterion = JapaneseCompositeLoss(
             vocab_size=vocab_size,
@@ -348,6 +377,9 @@ def run_ablation_mode(
             total_steps=steps,
             ortho_late_boost=float(loss_cfg.get("ortho_late_boost", 1.0)),
             subj_drop_loss_weight=float(loss_cfg.get("subj_drop_loss_weight", 1.0)),
+            fact_ratio=float(model_cfg["fact_ratio"]),
+            social_ratio=float(model_cfg["social_ratio"]),
+            modality_ratio=float(model_cfg["modality_ratio"]),
         ).to(device)
 
         params = [p for p in model.parameters() if p.requires_grad]
@@ -432,7 +464,7 @@ def run_ablation_mode(
         "device_name": f"{device_name} ({amp_cfg.label})",
         "steps": int(steps),
         "seed": int(seed),
-        "config_path": "configs/proposed_135m.yaml",
+        "config_path": config_path,
         "benchmark_path": bench_src,
         "datasets": cfg.get("data", {}).get("datasets", []),
         "hidden_size": hidden_size,
@@ -466,6 +498,7 @@ def run_scaleup_mode(
     plot_path: Path,
     benchmark_path: str,
     resume: bool,
+    gradient_checkpointing: bool = False,
 ) -> None:
     """Run scale-up comparison using pre-tokenized cache and checkpoint_latest.pt resume."""
     history_path = ckpt_root / "metrics_history.json"
@@ -506,6 +539,7 @@ def run_scaleup_mode(
             use_asymmetric_rope=cond.use_asymmetric_rope,
             use_pointer_copy=cond.use_pointer_copy,
             rope_mode=rope_mode,
+            gradient_checkpointing=gradient_checkpointing,
         ).to(device)
         criterion = JapaneseCompositeLoss(
             vocab_size=vocab_size,
@@ -517,6 +551,9 @@ def run_scaleup_mode(
             total_steps=steps,
             ortho_late_boost=float(loss_cfg.get("ortho_late_boost", 1.0)),
             subj_drop_loss_weight=float(loss_cfg.get("subj_drop_loss_weight", 1.0)),
+            fact_ratio=float(model_cfg["fact_ratio"]),
+            social_ratio=float(model_cfg["social_ratio"]),
+            modality_ratio=float(model_cfg["modality_ratio"]),
         ).to(device)
         params = [p for p in model.parameters() if p.requires_grad]
         optimizer = torch.optim.AdamW(
@@ -675,6 +712,7 @@ def main() -> None:
     parser.add_argument("--auto_resume", action="store_true")
     parser.add_argument("--config", type=str, default="configs/proposed_135m.yaml")
     parser.add_argument("--benchmark", type=str, default="data/eval_benchmark_ja.json")
+    parser.add_argument("--gradient_checkpointing", action="store_true")
     args = parser.parse_args()
 
     torch.set_float32_matmul_precision("high")
@@ -687,12 +725,17 @@ def main() -> None:
     train_cfg = cfg["training"]
     config_eff_bs = int(train_cfg["micro_batch_size"]) * int(train_cfg["grad_accum_steps"])
     eff_bs = int(args.effective_batch_size) if args.effective_batch_size is not None else config_eff_bs
+    gradient_checkpointing = bool(
+        args.gradient_checkpointing or cfg.get("model", {}).get("gradient_checkpointing", False)
+    )
+    est_params = estimate_model_params(cfg)
 
     micro_bs, accum_steps, batch_preset = select_batch_preset(
         device,
         effective_batch_size=eff_bs,
         micro_batch_size_override=args.micro_batch_size,
         grad_accum_override=args.grad_accum_steps,
+        model_params=est_params,
     )
 
     tokenizer = load_fixed_tokenizer(cfg)
@@ -754,6 +797,8 @@ def main() -> None:
             json_path=ablation_json,
             benchmark_path=args.benchmark,
             resume=resume,
+            gradient_checkpointing=gradient_checkpointing,
+            config_path=args.config,
         )
     else:
         cond_keys = [c.strip() for c in args.conditions.split(",") if c.strip()]
@@ -778,6 +823,7 @@ def main() -> None:
             plot_path=scaleup_plot,
             benchmark_path=args.benchmark,
             resume=resume,
+            gradient_checkpointing=gradient_checkpointing,
         )
 
 

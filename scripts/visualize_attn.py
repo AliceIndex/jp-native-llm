@@ -50,7 +50,11 @@ def visualize_attention(
     if ckpt_path and Path(ckpt_path).exists():
         ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
         m_cfg = ckpt["config"]["model"]
-        vocab_size = int(ckpt["config"]["tokenizer"]["max_vocab_size"])
+        state_dict = ckpt["model_state_dict"]
+        if "token_embed.weight" in state_dict:
+            vocab_size = int(state_dict["token_embed.weight"].shape[0])
+        else:
+            vocab_size = int(ckpt["config"]["tokenizer"]["max_vocab_size"])
         model = ProposedJapaneseLM(
             vocab_size=vocab_size,
             hidden_size=int(m_cfg["hidden_size"]),
@@ -62,8 +66,12 @@ def visualize_attention(
             modality_ratio=float(m_cfg["modality_ratio"]),
             theta_fact=float(m_cfg["theta_fact"]),
             theta_social=float(m_cfg["theta_social"]),
+            use_ortho_reg=bool(m_cfg.get("use_ortho_reg", True)),
+            use_asymmetric_rope=bool(m_cfg.get("use_asymmetric_rope", True)),
+            use_pointer_copy=bool(m_cfg.get("use_pointer_copy", True)),
+            rope_mode=m_cfg.get("rope_mode"),
         ).to(device)
-        model.load_state_dict(ckpt["model_state_dict"])
+        model.load_state_dict(state_dict, strict=False)
     else:
         model = ProposedJapaneseLM(vocab_size=32000, hidden_size=256, num_layers=2, num_heads=4, ffn_size=512).to(device)
 

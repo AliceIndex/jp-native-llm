@@ -199,14 +199,44 @@ def save_vocab_and_meta(
     return vocab_file, meta_file
 
 
+def resolve_vocab_output_paths(
+    cfg: Dict[str, Any],
+    target_vocab_size: int,
+    output_arg: Optional[str] = None,
+    meta_output_arg: Optional[str] = None,
+) -> Tuple[str, str]:
+    """Resolve vocab.json and vocab_meta.json paths without overwriting 32k defaults."""
+    tok_cfg = cfg.get("tokenizer", {})
+    if output_arg is not None:
+        vocab_out = str(output_arg)
+    elif tok_cfg.get("vocab_path") and int(tok_cfg.get("max_vocab_size", target_vocab_size)) == target_vocab_size:
+        vocab_out = str(tok_cfg["vocab_path"])
+    elif target_vocab_size == 32000:
+        vocab_out = "data/vocab.json"
+    elif target_vocab_size % 1000 == 0:
+        vocab_out = f"data/vocab_{target_vocab_size // 1000}k.json"
+    else:
+        vocab_out = f"data/vocab_{target_vocab_size}.json"
+
+    if meta_output_arg is not None:
+        meta_out = str(meta_output_arg)
+    elif vocab_out == "data/vocab.json":
+        meta_out = "data/vocab_meta.json"
+    else:
+        vp = Path(vocab_out)
+        meta_out = vp.with_name(f"{vp.stem}_meta.json").as_posix()
+
+    return vocab_out, meta_out
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Build fixed vocabulary from mixed Japanese corpus.")
     parser.add_argument("--config", type=str, default="configs/proposed_135m.yaml")
-    parser.add_argument("--num_docs", type=int, default=30000)
+    parser.add_argument("--num_docs", type=int, default=None)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--vocab_size", type=int, default=None)
-    parser.add_argument("--output", type=str, default="data/vocab.json")
-    parser.add_argument("--meta_output", type=str, default="data/vocab_meta.json")
+    parser.add_argument("--output_vocab", "--output", dest="output", type=str, default=None)
+    parser.add_argument("--output_meta", "--meta_output", dest="meta_output", type=str, default=None)
     args = parser.parse_args()
 
     set_seed(args.seed)
@@ -217,11 +247,22 @@ def main() -> None:
     target_vocab_size = (
         int(args.vocab_size) if args.vocab_size is not None else int(tok_cfg["max_vocab_size"])
     )
+    num_docs = (
+        int(args.num_docs)
+        if args.num_docs is not None
+        else (60000 if target_vocab_size >= 48000 else 30000)
+    )
     split_mode = str(tok_cfg["split_mode"])
+    output_path, meta_output_path = resolve_vocab_output_paths(
+        cfg=cfg,
+        target_vocab_size=target_vocab_size,
+        output_arg=args.output,
+        meta_output_arg=args.meta_output,
+    )
     max_chars = int(cfg.get("data", {}).get("max_chars_per_doc", 1200))
 
     print(
-        f"[build_vocab] Streaming up to {args.num_docs} docs "
+        f"[build_vocab] Streaming up to {num_docs} docs "
         f"(seed={args.seed}, target_vocab_size={target_vocab_size}, split_mode={split_mode})..."
     )
     ds = build_interleaved_stream(cfg)
@@ -230,7 +271,7 @@ def main() -> None:
         txt = (row.get("text") or "").strip()
         if len(txt) >= 20:
             sampled_texts.append(txt[:max_chars])
-            if len(sampled_texts) >= args.num_docs:
+            if len(sampled_texts) >= num_docs:
                 break
 
     token_to_id, stats = build_vocab_from_texts(
@@ -242,10 +283,10 @@ def main() -> None:
         cfg=cfg,
         target_vocab_size=target_vocab_size,
         split_mode=split_mode,
-        num_docs=args.num_docs,
+        num_docs=num_docs,
         seed=args.seed,
-        output_path=args.output,
-        meta_output_path=args.meta_output,
+        output_path=output_path,
+        meta_output_path=meta_output_path,
     )
     print(f"[build_vocab] Saved fixed vocab ({stats['actual_vocab_size']} tokens) to {vocab_file}")
     print(f"[build_vocab] Saved vocab metadata to {meta_file}")

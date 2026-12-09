@@ -411,6 +411,9 @@ def train_model(
             lambda_ortho=float(loss_cfg["lambda_ortho"]),
             lambda_subj=float(loss_cfg["lambda_subj"]),
             use_ortho_reg=use_ortho_reg,
+            fact_ratio=float(model_cfg["fact_ratio"]),
+            social_ratio=float(model_cfg["social_ratio"]),
+            modality_ratio=float(model_cfg["modality_ratio"]),
         ).to(device)
         params = list(model.parameters())
     else:
