@@ -42,6 +42,18 @@ from src.model.proposed_lm import ProposedJapaneseLM
 from src.tokenizer.ime_tokenizer import ProposedIMETokenizer
 
 
+def compute_needed_train_docs(
+    steps: int,
+    effective_batch_size: int,
+    max_cache_docs: int = 100_000,
+) -> int:
+    """Compute pre-tokenized train doc count, capping long runs at max_cache_docs."""
+    raw_docs = max(1, int(steps) * int(effective_batch_size))
+    if max_cache_docs > 0:
+        return min(raw_docs, int(max_cache_docs))
+    return raw_docs
+
+
 def estimate_model_params(cfg: Dict[str, Any]) -> int:
     """Estimate parameter count from model/tokenizer config for safe VRAM batch sizing."""
     m_cfg = cfg["model"]
@@ -713,6 +725,7 @@ def main() -> None:
     parser.add_argument("--config", type=str, default="configs/proposed_135m.yaml")
     parser.add_argument("--benchmark", type=str, default="data/eval_benchmark_ja.json")
     parser.add_argument("--gradient_checkpointing", action="store_true")
+    parser.add_argument("--max_cache_docs", type=int, default=100000)
     args = parser.parse_args()
 
     torch.set_float32_matmul_precision("high")
@@ -769,7 +782,11 @@ def main() -> None:
         scaleup_report = Path("reports/05_colab_scaleup_report.md")
         scaleup_plot = Path("reports/05_colab_scaleup_curves.png")
 
-    needed_train_docs = steps * micro_bs * accum_steps
+    needed_train_docs = compute_needed_train_docs(
+        steps=steps,
+        effective_batch_size=micro_bs * accum_steps,
+        max_cache_docs=args.max_cache_docs,
+    )
     cache = build_or_load_pretokenized_cache(
         cfg=cfg,
         needed_train_docs=needed_train_docs,

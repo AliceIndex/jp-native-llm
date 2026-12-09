@@ -6,11 +6,18 @@ from pathlib import Path
 import torch
 
 from scripts.build_vocab import build_vocab_from_texts, resolve_vocab_output_paths
-from scripts.run_colab_experiments import estimate_model_params, select_batch_preset
+from scripts.run_colab_experiments import (
+    compute_needed_train_docs,
+    estimate_model_params,
+    load_latest_checkpoint,
+    save_latest_checkpoint,
+    select_batch_preset,
+)
+from scripts.run_scaleup_experiment import _create_grad_scaler, build_cosine_warmup_scheduler
 from scripts.train_compare import load_config
 from src.constants import IGNORE_INDEX, SUBJ_ID
 from src.data.pretokenized_cache import resolve_cache_path
-from src.loss.composite_loss import JapaneseCompositeLoss
+from src.loss.composite_loss import JapaneseCompositeLoss, compute_loss_weights
 from src.model.proposed_lm import ProposedJapaneseLM
 from src.tokenizer.ime_tokenizer import ProposedIMETokenizer
 
@@ -194,3 +201,52 @@ def test_colab_batch_preset_for_300m_and_vocab_validation(tmp_path: Path) -> Non
     v64_out, m64_out = resolve_vocab_output_paths(cfg, target_vocab_size=64000)
     assert v64_out == "data/vocab_64k.json"
     assert m64_out == "data/vocab_64k_meta.json"
+
+
+def test_long_run_cache_doc_scaling_and_cosine_resume(tmp_path: Path) -> None:
+    assert compute_needed_train_docs(2500, 32) == 80000
+    assert compute_needed_train_docs(5000, 32) == 100000
+    assert compute_needed_train_docs(10000, 32) == 100000
+
+    # Verify Cosine LR + ortho_late_boost continuation from 5k -> 10k
+    model = ProposedJapaneseLM(vocab_size=512, hidden_size=128, num_layers=1, num_heads=4, ffn_size=256)
+    opt = torch.optim.AdamW(model.parameters(), lr=2e-4)
+    sched_5k = build_cosine_warmup_scheduler(opt, total_steps=5000, warmup_ratio=0.08)
+    scaler = _create_grad_scaler(enabled=False)
+    for _ in range(5000):
+        opt.step()
+        sched_5k.step()
+
+    ckpt = save_latest_checkpoint(
+        tmp_path / "full", "full", 5000, model, opt, sched_5k, scaler, {"full": []}, {"seed": 42}
+    )
+
+    model2 = ProposedJapaneseLM(vocab_size=512, hidden_size=128, num_layers=1, num_heads=4, ffn_size=256)
+    opt2 = torch.optim.AdamW(model2.parameters(), lr=2e-4)
+    sched_10k = build_cosine_warmup_scheduler(opt2, total_steps=10000, warmup_ratio=0.08)
+    scaler2 = _create_grad_scaler(enabled=False)
+    step_loaded, _, _, _ = load_latest_checkpoint(ckpt, model2, opt2, sched_10k, scaler2, torch.device("cpu"))
+    assert step_loaded == 5000
+
+    sched_10k.step()
+    lr_5001 = opt2.param_groups[0]["lr"]
+    assert 0.1 * 2e-4 < lr_5001 < 2e-4
+
+    eff_ortho_5001, _ = compute_loss_weights(
+        base_ortho=0.05,
+        base_subj=0.15,
+        step=5001,
+        total_steps=10000,
+        ortho_warmup_steps=500,
+        ortho_late_boost=1.5,
+    )
+    eff_ortho_10000, _ = compute_loss_weights(
+        base_ortho=0.05,
+        base_subj=0.15,
+        step=10000,
+        total_steps=10000,
+        ortho_warmup_steps=500,
+        ortho_late_boost=1.5,
+    )
+    assert 0.05 < eff_ortho_5001 < eff_ortho_10000
+    assert abs(eff_ortho_10000 - 0.075) < 1e-6
