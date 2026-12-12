@@ -5,7 +5,7 @@ import torch
 import torch.nn.functional as F
 
 from scripts.train_compare import compute_bpc
-from src.constants import IGNORE_INDEX, PAD_ID, SUBJ_ID
+from src.constants import IGNORE_INDEX, PAD_ID
 from src.loss.composite_loss import JapaneseCompositeLoss
 from src.model.baseline_lm import BaselineLlamaLM
 from src.model.proposed_lm import ProposedJapaneseLM
@@ -14,17 +14,16 @@ from src.tokenizer.ime_tokenizer import ProposedIMETokenizer
 
 def test_end_to_end_training_step_proposed() -> None:
     torch.manual_seed(42)
-    tokenizer = ProposedIMETokenizer(max_vocab_size=1024, split_mode="A", freeze_vocab=False)
+    tokenizer = ProposedIMETokenizer(max_vocab_size=1024, split_mode="B", freeze_vocab=False)
     texts = [
         "私は昨日、図書館へ行った。",
-        "雨が降った。したがって、傘をさした。",
-        "先生がいらっしゃいました。",
+        "彼に本をあげた。",
+        "田中はリンゴを食べた。",
     ]
-    batch = tokenizer.batch_encode(texts, max_len=64, device="cpu")
-
-    # Provide pseudo subject targets for <SUBJ> positions so subj_predictor is also exercised
-    subj_targets = torch.full_like(batch.input_ids, IGNORE_INDEX)
-    subj_targets[batch.input_ids == SUBJ_ID] = 32
+    batch = tokenizer.batch_encode(
+        texts, max_len=64, device="cpu", is_training=True, arg_drop_prob=1.0
+    )
+    assert batch.arg_targets is not None
 
     vocab_size = 1024
     hidden_size = 128
@@ -39,7 +38,7 @@ def test_end_to_end_training_step_proposed() -> None:
         vocab_size=vocab_size,
         hidden_size=hidden_size,
         lambda_ortho=0.05,
-        lambda_subj=0.15,
+        lambda_arg=0.15,
     )
     params = list(model.parameters())
     optimizer = torch.optim.AdamW(params, lr=1e-2)
@@ -49,13 +48,22 @@ def test_end_to_end_training_step_proposed() -> None:
     for _ in range(5):
         optimizer.zero_grad()
         out = model(batch)
+        assert out.arg_logits is not None and out.arg_positions is not None
+        n_fields = out.arg_positions.shape[0]
+        assert n_fields > 0
+        assert n_fields < batch.input_ids.numel()
+        assert out.arg_logits.shape == (n_fields, 3, vocab_size)
+
         loss_dict = criterion(
             out.logits,
             out.hidden_states,
             batch.input_ids,
-            subj_target_ids=subj_targets,
-            subj_logits=out.subj_logits,
+            arg_targets=batch.arg_targets,
+            arg_logits=out.arg_logits,
+            arg_positions=out.arg_positions,
         )
+        assert "loss_lm" in loss_dict and "loss_arg" in loss_dict
+        assert float(loss_dict["loss_arg"].item()) > 0.0
         loss = loss_dict["loss"]
         loss.backward()
 

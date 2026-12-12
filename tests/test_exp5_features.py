@@ -8,7 +8,6 @@ from scripts.run_colab_experiments import (
     compute_composite_score,
     save_best_checkpoint,
 )
-from src.constants import IGNORE_INDEX, SUBJ_ID
 from src.loss.composite_loss import JapaneseCompositeLoss, compute_loss_weights
 from src.model.proposed_lm import ProposedJapaneseLM
 from src.model.rope import AsymmetricJapaneseRoPE, HybridAsymmetricRoPE, StandardRoPE
@@ -47,10 +46,12 @@ def test_hybrid_asymmetric_rope_forward_backward() -> None:
     torch.manual_seed(42)
     tok = ProposedIMETokenizer(max_vocab_size=1024, split_mode="B", freeze_vocab=False)
     batch = tok.batch_encode(
-        ["太郎は駅へ急いだ。しかし、電車に乗り遅れた。"], max_len=32, device="cpu"
+        ["太郎は駅へ急いだ。しかし、電車に乗り遅れた。"],
+        max_len=32,
+        device="cpu",
+        is_training=True,
+        arg_drop_prob=1.0,
     )
-    subj_targets = torch.full_like(batch.input_ids, IGNORE_INDEX)
-    subj_targets[batch.input_ids == SUBJ_ID] = 32
 
     m_asym = ProposedJapaneseLM(
         vocab_size=1024, hidden_size=128, num_layers=1, num_heads=4, ffn_size=256, rope_mode="asymmetric"
@@ -74,7 +75,12 @@ def test_hybrid_asymmetric_rope_forward_backward() -> None:
 
     loss_fn = JapaneseCompositeLoss(vocab_size=1024, hidden_size=128)
     loss_dict = loss_fn(
-        out_hyb.logits, out_hyb.hidden_states, batch.input_ids, subj_targets, out_hyb.subj_logits
+        out_hyb.logits,
+        out_hyb.hidden_states,
+        batch.input_ids,
+        batch.arg_targets,
+        out_hyb.arg_logits,
+        out_hyb.arg_positions,
     )
     loss_dict["loss"].backward()
     for p in m_hyb.parameters():

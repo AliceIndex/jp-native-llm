@@ -1,4 +1,4 @@
-"""Parallel pre-tokenization and disk caching for high-throughput GPU training."""
+"""Parallel pre-tokenization and compact .pt caching for high-throughput GPU training."""
 
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
@@ -8,12 +8,12 @@ import os
 from pathlib import Path
 import random
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import torch
 import torch.nn.functional as F
 
-from src.constants import FIELD_ID, IGNORE_INDEX, PAD_ID, SUBJ_ID
+from src.constants import FIELD_ID, GA_ID, IGNORE_INDEX, NI_ID, PAD_ID, WO_ID
 from src.contracts import ModelInputBatch
 from src.tokenizer.ime_tokenizer import ProposedIMETokenizer
 
@@ -31,11 +31,17 @@ def _init_worker(vocab_path: str, max_vocab_size: int, split_mode: str, max_len:
     _WORKER_MAX_LEN = max_len
 
 
-def _encode_chunk_worker(args: Tuple[List[str], bool, int]) -> Dict[str, Any]:
-    texts, is_training, chunk_seed = args
+def _encode_chunk_worker(args: Tuple[List[str], bool, int, float]) -> Dict[str, Any]:
+    texts, is_training, chunk_seed, arg_drop_prob = args
     assert _WORKER_TOKENIZER is not None
     random.seed(chunk_seed)
-    return _encode_texts_to_dict(_WORKER_TOKENIZER, texts, _WORKER_MAX_LEN, is_training)
+    return _encode_texts_to_dict(
+        _WORKER_TOKENIZER,
+        texts,
+        _WORKER_MAX_LEN,
+        is_training,
+        arg_drop_prob=arg_drop_prob,
+    )
 
 
 def _encode_texts_to_dict(
@@ -43,31 +49,40 @@ def _encode_texts_to_dict(
     texts: List[str],
     max_len: int,
     is_training: bool,
+    arg_drop_prob: float = 0.5,
 ) -> Dict[str, Any]:
+    """Encode texts into compact integer tensors (int32/int16/uint8) for disk and RAM efficiency."""
     n = len(texts)
-    input_ids = torch.full((n, max_len), PAD_ID, dtype=torch.int64)
+    input_ids = torch.full((n, max_len), PAD_ID, dtype=torch.int32)
     role_ids = torch.zeros((n, max_len), dtype=torch.uint8)
-    phrase_span_ids = torch.zeros((n, max_len), dtype=torch.int32)
-    clause_span_ids = torch.zeros((n, max_len), dtype=torch.int32)
-    subj_targets = torch.full((n, max_len), IGNORE_INDEX, dtype=torch.int64)
-    raw_char_counts: List[int] = []
+    phrase_span_ids = torch.zeros((n, max_len), dtype=torch.int16)
+    clause_span_ids = torch.zeros((n, max_len), dtype=torch.int16)
+    arg_targets = torch.full((n, max_len, 3), IGNORE_INDEX, dtype=torch.int32)
+    raw_char_counts = torch.zeros((n,), dtype=torch.int32)
 
     for i, text in enumerate(texts):
-        enc = tokenizer.encode_single(text, max_len=max_len, is_training=is_training)
+        enc = tokenizer.encode_single(
+            text, max_len=max_len, is_training=is_training, arg_drop_prob=arg_drop_prob
+        )
         length = len(enc["ids"])
-        input_ids[i, :length] = torch.tensor(enc["ids"], dtype=torch.int64)
+        input_ids[i, :length] = torch.tensor(enc["ids"], dtype=torch.int32)
         role_ids[i, :length] = torch.tensor(enc["roles"], dtype=torch.uint8)
-        phrase_span_ids[i, :length] = torch.tensor(enc["phrases"], dtype=torch.int32)
-        clause_span_ids[i, :length] = torch.tensor(enc["clauses"], dtype=torch.int32)
-        subj_targets[i, :length] = torch.tensor(enc["subj_targets"], dtype=torch.int64)
-        raw_char_counts.append(int(enc["raw_char_count"]))
+        phrase_span_ids[i, :length] = torch.tensor(enc["phrases"], dtype=torch.int32).clamp(
+            0, 32767
+        ).to(torch.int16)
+        clause_span_ids[i, :length] = torch.tensor(enc["clauses"], dtype=torch.int32).clamp(
+            0, 32767
+        ).to(torch.int16)
+        if is_training:
+            arg_targets[i, :length] = torch.tensor(enc["arg_targets"], dtype=torch.int32)
+        raw_char_counts[i] = int(enc["raw_char_count"])
 
     return {
         "input_ids": input_ids,
         "role_ids": role_ids,
         "phrase_span_ids": phrase_span_ids,
         "clause_span_ids": clause_span_ids,
-        "subj_targets": subj_targets,
+        "arg_targets": arg_targets,
         "raw_char_counts": raw_char_counts,
     }
 
@@ -81,13 +96,17 @@ def _parallel_encode_texts(
     is_training: bool,
     seed: int,
     num_workers: Optional[int] = None,
+    arg_drop_prob: float = 0.5,
 ) -> Dict[str, Any]:
     if not texts:
         return _encode_texts_to_dict(
-            ProposedIMETokenizer(max_vocab_size=max_vocab_size, split_mode=split_mode, vocab_path=vocab_path),
+            ProposedIMETokenizer(
+                max_vocab_size=max_vocab_size, split_mode=split_mode, vocab_path=vocab_path
+            ),
             [],
             max_len,
             is_training,
+            arg_drop_prob=arg_drop_prob,
         )
 
     workers = num_workers if num_workers is not None else min(os.cpu_count() or 1, 8)
@@ -96,11 +115,13 @@ def _parallel_encode_texts(
         tok = ProposedIMETokenizer(
             max_vocab_size=max_vocab_size, split_mode=split_mode, vocab_path=vocab_path
         )
-        return _encode_texts_to_dict(tok, texts, max_len, is_training)
+        return _encode_texts_to_dict(
+            tok, texts, max_len, is_training, arg_drop_prob=arg_drop_prob
+        )
 
     chunk_size = max(1, math.ceil(len(texts) / workers))
     chunks = [
-        (texts[i : i + chunk_size], is_training, seed + idx)
+        (texts[i : i + chunk_size], is_training, seed + idx, arg_drop_prob)
         for idx, i in enumerate(range(0, len(texts), chunk_size))
     ]
     with ProcessPoolExecutor(
@@ -115,26 +136,66 @@ def _parallel_encode_texts(
         "role_ids": torch.cat([p["role_ids"] for p in parts], dim=0),
         "phrase_span_ids": torch.cat([p["phrase_span_ids"] for p in parts], dim=0),
         "clause_span_ids": torch.cat([p["clause_span_ids"] for p in parts], dim=0),
-        "subj_targets": torch.cat([p["subj_targets"] for p in parts], dim=0),
-        "raw_char_counts": [c for p in parts for c in p["raw_char_counts"]],
+        "arg_targets": torch.cat([p["arg_targets"] for p in parts], dim=0),
+        "raw_char_counts": torch.cat([p["raw_char_counts"] for p in parts], dim=0),
     }
+
+
+def strip_slots_from_tensors(
+    input_ids: torch.Tensor,
+    role_ids: torch.Tensor,
+    phrase_span_ids: torch.Tensor,
+    clause_span_ids: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Vectorized dynamic removal of <GA>/<WO>/<NI>/<FIELD> slots with left-repacking."""
+    keep = (
+        (input_ids != GA_ID)
+        & (input_ids != WO_ID)
+        & (input_ids != NI_ID)
+        & (input_ids != FIELD_ID)
+    )
+    order = torch.argsort((~keep).to(torch.int8), dim=1, stable=True)
+    kept_len = keep.sum(dim=1)
+    seq_len = input_ids.shape[1]
+    valid_pos = torch.arange(seq_len, device=input_ids.device).unsqueeze(0) < kept_len.unsqueeze(1)
+
+    new_input_ids = torch.gather(input_ids, 1, order).masked_fill(~valid_pos, PAD_ID)
+    new_role_ids = torch.gather(role_ids, 1, order).masked_fill(~valid_pos, 0)
+    new_phrase_span_ids = torch.gather(phrase_span_ids, 1, order).masked_fill(~valid_pos, 0)
+    new_clause_span_ids = torch.gather(clause_span_ids, 1, order).masked_fill(~valid_pos, 0)
+    return new_input_ids, new_role_ids, new_phrase_span_ids, new_clause_span_ids
+
+
+def _load_pt_dict(path: Path, mmap: bool = True) -> Dict[str, Any]:
+    try:
+        return torch.load(path, map_location="cpu", weights_only=True, mmap=mmap)
+    except Exception:
+        return torch.load(path, map_location="cpu", weights_only=False, mmap=mmap)
+
+
+def _to_char_count_list(counts: Union[torch.Tensor, List[int]], idx: Any) -> List[int]:
+    if isinstance(counts, torch.Tensor):
+        return [int(x) for x in counts[idx].tolist()]
+    if isinstance(idx, slice):
+        return [int(x) for x in counts[idx]]
+    return [int(counts[i]) for i in idx]
 
 
 @dataclass
 class PretokenizedDatasetCache:
-    """In-memory pre-tokenized tensor cache for zero-CPU-overhead training loops."""
+    """Compact pre-tokenized tensor cache for zero-CPU-overhead GPU training loops."""
 
     train_input_ids: torch.Tensor
     train_role_ids: torch.Tensor
     train_phrase_span_ids: torch.Tensor
     train_clause_span_ids: torch.Tensor
-    train_subj_targets: torch.Tensor
-    train_raw_char_counts: List[int]
+    train_arg_targets: torch.Tensor
+    train_raw_char_counts: Union[torch.Tensor, List[int]]
     val_input_ids: torch.Tensor
     val_role_ids: torch.Tensor
     val_phrase_span_ids: torch.Tensor
     val_clause_span_ids: torch.Tensor
-    val_raw_char_counts: List[int]
+    val_raw_char_counts: Union[torch.Tensor, List[int]]
     metadata: Optional[Dict[str, Any]] = None
     pinned: bool = False
 
@@ -145,7 +206,7 @@ class PretokenizedDatasetCache:
         self.train_role_ids = self.train_role_ids.pin_memory()
         self.train_phrase_span_ids = self.train_phrase_span_ids.pin_memory()
         self.train_clause_span_ids = self.train_clause_span_ids.pin_memory()
-        self.train_subj_targets = self.train_subj_targets.pin_memory()
+        self.train_arg_targets = self.train_arg_targets.pin_memory()
         self.pinned = True
 
     @property
@@ -156,33 +217,148 @@ class PretokenizedDatasetCache:
     def num_val_docs(self) -> int:
         return int(self.val_input_ids.shape[0])
 
+    def _to_model_batch(
+        self,
+        input_ids: torch.Tensor,
+        role_ids: torch.Tensor,
+        phrase_span_ids: torch.Tensor,
+        clause_span_ids: torch.Tensor,
+        raw_char_counts: List[int],
+        device: torch.device,
+        arg_targets: Optional[torch.Tensor] = None,
+        strip_slots: bool = False,
+    ) -> ModelInputBatch:
+        non_blocking = device.type == "cuda"
+        dev_input_ids = input_ids.to(device=device, dtype=torch.int64, non_blocking=non_blocking)
+        dev_role_ids = role_ids.to(device=device, dtype=torch.uint8, non_blocking=non_blocking)
+        dev_phrase_ids = phrase_span_ids.to(
+            device=device, dtype=torch.int32, non_blocking=non_blocking
+        )
+        dev_clause_ids = clause_span_ids.to(
+            device=device, dtype=torch.int32, non_blocking=non_blocking
+        )
+        dev_arg_targets = (
+            arg_targets.to(device=device, dtype=torch.int64, non_blocking=non_blocking)
+            if arg_targets is not None and not strip_slots
+            else None
+        )
+
+        if strip_slots:
+            dev_input_ids, dev_role_ids, dev_phrase_ids, dev_clause_ids = strip_slots_from_tensors(
+                dev_input_ids, dev_role_ids, dev_phrase_ids, dev_clause_ids
+            )
+
+        return ModelInputBatch(
+            input_ids=dev_input_ids,
+            role_ids=dev_role_ids,
+            phrase_span_ids=dev_phrase_ids,
+            clause_span_ids=dev_clause_ids,
+            raw_char_counts=raw_char_counts,
+            arg_targets=dev_arg_targets,
+        )
+
     def get_train_batch(
         self,
         cursor: int,
         batch_size: int,
         device: torch.device,
+        strip_slots: bool = False,
     ) -> Tuple[ModelInputBatch, int]:
         n = self.num_train_docs
         if cursor + batch_size <= n:
-            idx = slice(cursor, cursor + batch_size)
+            idx: Any = slice(cursor, cursor + batch_size)
             next_cursor = cursor + batch_size
-            raw_counts = self.train_raw_char_counts[cursor : cursor + batch_size]
         else:
-            indices = [(cursor + k) % n for k in range(batch_size)]
-            idx = indices  # type: ignore[assignment]
+            idx = [(cursor + k) % n for k in range(batch_size)]
             next_cursor = (cursor + batch_size) % n
-            raw_counts = [self.train_raw_char_counts[i] for i in indices]
 
-        non_blocking = device.type == "cuda"
-        batch = ModelInputBatch(
-            input_ids=self.train_input_ids[idx].to(device, non_blocking=non_blocking),
-            role_ids=self.train_role_ids[idx].to(device, non_blocking=non_blocking),
-            phrase_span_ids=self.train_phrase_span_ids[idx].to(device, non_blocking=non_blocking),
-            clause_span_ids=self.train_clause_span_ids[idx].to(device, non_blocking=non_blocking),
-            raw_char_counts=raw_counts,
-            subj_targets=self.train_subj_targets[idx].to(device, non_blocking=non_blocking),
+        raw_counts = _to_char_count_list(self.train_raw_char_counts, idx)
+        batch = self._to_model_batch(
+            self.train_input_ids[idx],
+            self.train_role_ids[idx],
+            self.train_phrase_span_ids[idx],
+            self.train_clause_span_ids[idx],
+            raw_counts,
+            device=device,
+            arg_targets=self.train_arg_targets[idx],
+            strip_slots=strip_slots,
         )
         return batch, next_cursor
+
+    def get_val_batch(
+        self,
+        start: int,
+        batch_size: int,
+        device: torch.device,
+        strip_slots: bool = False,
+    ) -> ModelInputBatch:
+        sl = slice(start, min(start + batch_size, self.num_val_docs))
+        raw_counts = _to_char_count_list(self.val_raw_char_counts, sl)
+        return self._to_model_batch(
+            self.val_input_ids[sl],
+            self.val_role_ids[sl],
+            self.val_phrase_span_ids[sl],
+            self.val_clause_span_ids[sl],
+            raw_counts,
+            device=device,
+            arg_targets=None,
+            strip_slots=strip_slots,
+        )
+
+    def save_split_pt(self, train_path: Path, val_path: Path) -> Tuple[Path, Path]:
+        """Save compact train_tokens.pt and val_tokens.pt binary tensor files."""
+        train_path.parent.mkdir(parents=True, exist_ok=True)
+        val_path.parent.mkdir(parents=True, exist_ok=True)
+        meta = dict(self.metadata or {})
+        torch.save(
+            {
+                "input_ids": self.train_input_ids,
+                "role_ids": self.train_role_ids,
+                "phrase_span_ids": self.train_phrase_span_ids,
+                "clause_span_ids": self.train_clause_span_ids,
+                "arg_targets": self.train_arg_targets,
+                "raw_char_counts": self.train_raw_char_counts,
+                "metadata": meta,
+            },
+            train_path,
+        )
+        torch.save(
+            {
+                "input_ids": self.val_input_ids,
+                "role_ids": self.val_role_ids,
+                "phrase_span_ids": self.val_phrase_span_ids,
+                "clause_span_ids": self.val_clause_span_ids,
+                "raw_char_counts": self.val_raw_char_counts,
+                "metadata": meta,
+            },
+            val_path,
+        )
+        return train_path, val_path
+
+    @classmethod
+    def load_split_pt(
+        cls,
+        train_path: Path,
+        val_path: Path,
+        mmap: bool = True,
+    ) -> "PretokenizedDatasetCache":
+        """Load train_tokens.pt and val_tokens.pt (memory-mapped when supported)."""
+        tr = _load_pt_dict(train_path, mmap=mmap)
+        va = _load_pt_dict(val_path, mmap=mmap)
+        return cls(
+            train_input_ids=tr["input_ids"],
+            train_role_ids=tr["role_ids"],
+            train_phrase_span_ids=tr["phrase_span_ids"],
+            train_clause_span_ids=tr["clause_span_ids"],
+            train_arg_targets=tr["arg_targets"],
+            train_raw_char_counts=tr["raw_char_counts"],
+            val_input_ids=va["input_ids"],
+            val_role_ids=va["role_ids"],
+            val_phrase_span_ids=va["phrase_span_ids"],
+            val_clause_span_ids=va["clause_span_ids"],
+            val_raw_char_counts=va["raw_char_counts"],
+            metadata=tr.get("metadata") or va.get("metadata"),
+        )
 
     def save(self, path: Path) -> Path:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -192,7 +368,7 @@ class PretokenizedDatasetCache:
                 "train_role_ids": self.train_role_ids,
                 "train_phrase_span_ids": self.train_phrase_span_ids,
                 "train_clause_span_ids": self.train_clause_span_ids,
-                "train_subj_targets": self.train_subj_targets,
+                "train_arg_targets": self.train_arg_targets,
                 "train_raw_char_counts": self.train_raw_char_counts,
                 "val_input_ids": self.val_input_ids,
                 "val_role_ids": self.val_role_ids,
@@ -206,14 +382,14 @@ class PretokenizedDatasetCache:
         return path
 
     @classmethod
-    def load(cls, path: Path) -> "PretokenizedDatasetCache":
-        data = torch.load(path, map_location="cpu", weights_only=False)
+    def load(cls, path: Path, mmap: bool = False) -> "PretokenizedDatasetCache":
+        data = _load_pt_dict(path, mmap=mmap)
         return cls(
             train_input_ids=data["train_input_ids"],
             train_role_ids=data["train_role_ids"],
             train_phrase_span_ids=data["train_phrase_span_ids"],
             train_clause_span_ids=data["train_clause_span_ids"],
-            train_subj_targets=data["train_subj_targets"],
+            train_arg_targets=data["train_arg_targets"],
             train_raw_char_counts=data["train_raw_char_counts"],
             val_input_ids=data["val_input_ids"],
             val_role_ids=data["val_role_ids"],
@@ -232,23 +408,16 @@ def evaluate_cached_val(
     device: torch.device,
     amp_dtype: torch.dtype = torch.bfloat16,
     amp_enabled: bool = True,
+    strip_slots: bool = False,
 ) -> Tuple[float, float]:
     """Evaluate validation loss and BPC directly from pre-tokenized cache tensors."""
     model.eval()
     total_nats = 0.0
     total_tokens = 0
     total_chars = 0
-    non_blocking = device.type == "cuda"
 
     for i in range(0, cache.num_val_docs, batch_size):
-        sl = slice(i, i + batch_size)
-        batch = ModelInputBatch(
-            input_ids=cache.val_input_ids[sl].to(device, non_blocking=non_blocking),
-            role_ids=cache.val_role_ids[sl].to(device, non_blocking=non_blocking),
-            phrase_span_ids=cache.val_phrase_span_ids[sl].to(device, non_blocking=non_blocking),
-            clause_span_ids=cache.val_clause_span_ids[sl].to(device, non_blocking=non_blocking),
-            raw_char_counts=cache.val_raw_char_counts[sl],
-        )
+        batch = cache.get_val_batch(i, batch_size, device, strip_slots=strip_slots)
         with torch.amp.autocast(
             device.type, dtype=amp_dtype, enabled=(amp_enabled and device.type == "cuda")
         ):
@@ -257,7 +426,9 @@ def evaluate_cached_val(
         shift_targets = batch.input_ids[:, 1:].clone()
         excluded = (
             (shift_targets == PAD_ID)
-            | (shift_targets == SUBJ_ID)
+            | (shift_targets == GA_ID)
+            | (shift_targets == WO_ID)
+            | (shift_targets == NI_ID)
             | (shift_targets == FIELD_ID)
         )
         shift_targets[excluded] = IGNORE_INDEX
@@ -318,7 +489,7 @@ def build_or_load_pretokenized_cache(
     num_workers: Optional[int] = None,
 ) -> PretokenizedDatasetCache:
     """Load pre-tokenized .pt cache if present, else stream and tokenize in parallel."""
-    from scripts.train_compare import stream_texts
+    from src.data.stream_loader import stream_texts
 
     tok_cfg = cfg["tokenizer"]
     model_cfg = cfg["model"]
@@ -389,7 +560,7 @@ def build_or_load_pretokenized_cache(
         train_role_ids=train_dict["role_ids"],
         train_phrase_span_ids=train_dict["phrase_span_ids"],
         train_clause_span_ids=train_dict["clause_span_ids"],
-        train_subj_targets=train_dict["subj_targets"],
+        train_arg_targets=train_dict["arg_targets"],
         train_raw_char_counts=train_dict["raw_char_counts"],
         val_input_ids=val_dict["input_ids"],
         val_role_ids=val_dict["role_ids"],

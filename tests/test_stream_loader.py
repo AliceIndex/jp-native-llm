@@ -142,3 +142,102 @@ def test_partial_and_full_fallback_on_load_error(monkeypatch: pytest.MonkeyPatch
     val_fb, _ = train_compare.stream_texts(cfg_all_bad)
     assert len(val_fb) == 4
     assert all(t.startswith("FALLBACK_") for t in val_fb)
+
+
+def test_stream_loader_oasst2_filtering_and_real_persona_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.data import stream_loader
+
+    oasst_rows = [
+        {"text": "これは十分な長さを持つ日本語の質問と回答のテスト文です。", "lang": "ja"},
+        {"text": "This is an English message that must be filtered out.", "lang": "en"},
+        {"text": "はい", "lang": "ja"},
+        {"text": "ありがとう！", "lang": "ja"},
+        {"text": "短い", "lang": "ja"},
+        {"text": "了解です。", "lang": "ja"},
+        {"text": "二つ目の有効な日本語メッセージで、長さが二十文字以上あります。", "lang": "ja"},
+    ]
+    jiniac_rows = [
+        {
+            "conversations": [
+                {"from": "user", "value": "あなたはチャットボットです。\n\nこんにちは！"},
+                {"from": "assistant", "value": "こんにちは、今日はいい天気ですね。"},
+            ]
+        }
+    ]
+
+    def fake_loader(name: str, split: str = "train", streaming: bool = True) -> IterableDataset:
+        assert streaming is True
+        if name == "OpenAssistant/oasst2":
+            return _make_mock_iterable(oasst_rows)
+        if name == "nu-dialogue/real-persona-chat":
+            raise RuntimeError("Dataset scripts are no longer supported, please use parquet")
+        if name == "JINIAC/real-persona-chat":
+            return _make_mock_iterable(jiniac_rows)
+        raise AssertionError(f"Unexpected dataset {name}")
+
+    oasst_ds = stream_loader.load_and_normalize_stream(
+        {
+            "name": "OpenAssistant/oasst2",
+            "split": "train",
+            "text_column": "text",
+            "prob": 0.1,
+            "lang": "ja",
+            "min_chars": 20,
+        },
+        dataset_loader=fake_loader,
+    )
+    oasst_out = list(oasst_ds)
+    assert len(oasst_out) == 2
+    assert all(list(row.keys()) == ["text"] for row in oasst_out)
+    assert oasst_out[0]["text"].startswith("これは十分な長さを持つ日本語")
+    assert oasst_out[1]["text"].startswith("二つ目の有効な日本語メッセージ")
+
+    persona_ds = stream_loader.load_and_normalize_stream(
+        {
+            "name": "nu-dialogue/real-persona-chat",
+            "split": "train",
+            "text_column": "utterances",
+            "prob": 0.25,
+        },
+        dataset_loader=fake_loader,
+    )
+    persona_out = list(persona_ds)
+    assert persona_out == [{"text": "こんにちは！\nこんにちは、今日はいい天気ですね。"}]
+
+
+def test_stream_loader_v2_five_corpus_mix_all_exhausted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.data import stream_loader
+
+    captured_kwargs: Dict[str, Any] = {}
+
+    def fake_interleave(datasets_list: List[Any], **kwargs: Any) -> Any:
+        captured_kwargs.update(kwargs)
+        return datasets_list[0]
+
+    monkeypatch.setattr(stream_loader, "interleave_datasets", fake_interleave)
+
+    mapping = {
+        "izumi-lab/wikipedia-ja-20230720": [{"text": _long_text("WIKI", i)} for i in range(3)],
+        "izumi-lab/wikinews-ja-20230728": [{"text": _long_text("NEWS", i)} for i in range(3)],
+        "nu-dialogue/real-persona-chat": [
+            {"utterances": [{"text": "こんにちは、今日の調子はどうですか？"}, {"text": "元気ですよ！"}]}
+        ],
+        "OpenAssistant/oasst2": [
+            {"text": _long_text("OASST", i), "lang": "ja"} for i in range(3)
+        ],
+        "globis-university/aozorabunko-clean": [{"text": _long_text("AOZORA", i)} for i in range(3)],
+    }
+
+    def fake_loader(name: str, split: str = "train", streaming: bool = True) -> IterableDataset:
+        return _make_mock_iterable(mapping[name])
+
+    cfg = {"seed": 42, "data": {"datasets": stream_loader.DEFAULT_V2_DATASETS}}
+    stream_loader.build_interleaved_stream(cfg, dataset_loader=fake_loader)
+
+    assert captured_kwargs["stopping_strategy"] == "all_exhausted"
+    assert captured_kwargs["seed"] == 42
+    assert captured_kwargs["probabilities"] == pytest.approx([0.35, 0.15, 0.25, 0.10, 0.15])

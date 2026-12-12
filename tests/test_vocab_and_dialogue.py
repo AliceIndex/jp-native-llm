@@ -4,9 +4,9 @@ import json
 from pathlib import Path
 import pytest
 
-from scripts.build_vocab import build_vocab_from_texts, save_vocab_and_meta
+from scripts.build_vocab import build_vocab_from_texts, resolve_vocab_output_paths, save_vocab_and_meta
 from scripts.train_compare import format_dialogue_session
-from src.constants import BOS_ID, EOS_ID, FIELD_ID, PAD_ID, SUBJ_ID, UNK_ID
+from src.constants import BOS_ID, EOS_ID, FIELD_ID, GA_ID, NI_ID, PAD_ID, UNK_ID, WO_ID
 from src.tokenizer.ime_tokenizer import ProposedIMETokenizer
 
 
@@ -66,12 +66,17 @@ def test_build_vocab_and_fixed_reload_roundtrip(tmp_path: Path) -> None:
     tok = ProposedIMETokenizer(max_vocab_size=target_size, split_mode="B", vocab_path=str(vocab_path))
     assert tok.freeze_vocab is True
     assert tok.vocab_size == target_size
-    assert tok.token_to_id["<PAD>"] == PAD_ID
-    assert tok.token_to_id["<BOS>"] == BOS_ID
-    assert tok.token_to_id["<EOS>"] == EOS_ID
-    assert tok.token_to_id["<SUBJ>"] == SUBJ_ID
-    assert tok.token_to_id["<FIELD>"] == FIELD_ID
-    assert tok.token_to_id["<UNK>"] == UNK_ID
+    assert tok.token_to_id["<PAD>"] == PAD_ID == 0
+    assert tok.token_to_id["<BOS>"] == BOS_ID == 1
+    assert tok.token_to_id["<EOS>"] == EOS_ID == 2
+    assert tok.token_to_id["<GA>"] == GA_ID == 3
+    assert tok.token_to_id["<WO>"] == WO_ID == 4
+    assert tok.token_to_id["<NI>"] == NI_ID == 5
+    assert tok.token_to_id["<FIELD>"] == FIELD_ID == 6
+    assert tok.token_to_id["<UNK>"] == UNK_ID == 7
+    assert "<SUBJ>" not in tok.token_to_id
+    assert tok.token_to_id["<RESERVED_8>"] == 8
+    assert tok.token_to_id["<RESERVED_31>"] == 31
 
     sample = "太郎は駅へ急いだ。"
     enc = tok.encode_single(sample, max_len=64)
@@ -90,3 +95,25 @@ def test_tokenizer_vocab_size_mismatch_raises(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="vocab_size mismatch"):
         ProposedIMETokenizer(max_vocab_size=2048, split_mode="B", vocab_path=str(vocab_file))
+
+
+def test_resolve_vocab_output_paths_v2_defaults() -> None:
+    vocab_48k, meta_48k = resolve_vocab_output_paths(cfg={}, target_vocab_size=48000)
+    assert vocab_48k == "data/vocab_v2.json"
+    assert meta_48k == "data/vocab_v2_meta.json"
+
+    vocab_64k, meta_64k = resolve_vocab_output_paths(cfg={}, target_vocab_size=64000)
+    assert vocab_64k == "data/vocab_64k.json"
+    assert meta_64k == "data/vocab_64k_meta.json"
+
+
+def test_build_vocab_48k_preserves_fallback_characters() -> None:
+    texts = [
+        "太郎は駅へ急いだ。しかし、電車に乗り遅れた。",
+        "マジで！？それめっちゃ面白いじゃん！明日また話そうよ。",
+    ]
+    token_to_id, stats = build_vocab_from_texts(texts, target_vocab_size=48000, split_mode="B")
+    assert len(token_to_id) == 48000
+    assert stats["actual_vocab_size"] == 48000
+    for ch in ("a", "Z", "あ", "ん", "ア", "ン", "。", "、"):
+        assert ch in token_to_id

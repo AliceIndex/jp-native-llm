@@ -210,8 +210,9 @@ def _run_single_condition(
                     out.logits,
                     out.hidden_states,
                     batch.input_ids,
-                    subj_target_ids=batch.subj_targets,
-                    subj_logits=out.subj_logits,
+                    arg_targets=batch.arg_targets,
+                    arg_logits=out.arg_logits,
+                    arg_positions=out.arg_positions,
                 )
                 loss = loss_dict["loss"] / accum_steps
 

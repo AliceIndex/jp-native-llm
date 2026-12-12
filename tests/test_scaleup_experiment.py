@@ -43,9 +43,16 @@ def test_select_amp_config_auto_fallback() -> None:
 def test_model_output_accepts_float16() -> None:
     logits = torch.randn(1, 4, 32, dtype=torch.float16)
     hidden = torch.randn(1, 4, 16, dtype=torch.float16)
-    subj_logits = torch.randn(1, 4, 32, dtype=torch.float16)
-    out = ModelOutput(logits=logits, hidden_states=hidden, subj_logits=subj_logits)
+    arg_logits = torch.randn(1, 3, 32, dtype=torch.float16)
+    arg_positions = torch.tensor([[0, 3]], dtype=torch.int64)
+    out = ModelOutput(
+        logits=logits,
+        hidden_states=hidden,
+        arg_logits=arg_logits,
+        arg_positions=arg_positions,
+    )
     assert out.logits.dtype == torch.float16
+    assert out.arg_logits is not None and out.arg_logits.shape == (1, 3, 32)
 
 
 def test_cosine_warmup_scheduler() -> None:

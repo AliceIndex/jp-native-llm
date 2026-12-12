@@ -1,4 +1,4 @@
-"""Build a fixed, reproducible vocabulary (data/vocab.json) from the mixed corpus stream."""
+"""Build a fixed, reproducible vocabulary (data/vocab_v2.json) from the mixed corpus stream."""
 
 import argparse
 from collections import Counter
@@ -9,8 +9,9 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from sudachipy import Dictionary, SplitMode
 
-from scripts.train_compare import build_interleaved_stream, load_config, set_seed
+from scripts.train_compare import load_config, set_seed
 from src.constants import RESERVED_OFFSET, SPECIAL_TOKEN_STRINGS, UNK_ID
+from src.data.stream_loader import build_interleaved_stream
 from src.tokenizer.ime_tokenizer import ProposedIMETokenizer
 
 _SPLIT_MODE_MAP: Dict[str, SplitMode] = {
@@ -67,7 +68,7 @@ def _compute_probe_coverage(
 
 def build_vocab_from_texts(
     texts: Iterable[str],
-    target_vocab_size: int = 32000,
+    target_vocab_size: int = 48000,
     split_mode: str = "B",
 ) -> Tuple[Dict[str, int], Dict[str, Any]]:
     """Count SudachiPy morphemes over texts and build a fixed token_to_id mapping."""
@@ -142,6 +143,10 @@ def build_vocab_from_texts(
             break
         _add_token(chr(code))
 
+    # 5. Pad any remaining slots on synthetic/tiny corpora up to target_vocab_size
+    while len(token_to_id) < target_vocab_size:
+        _add_token(f"<UNUSED_{next_id}>")
+
     if len(token_to_id) != target_vocab_size:
         raise RuntimeError(
             f"Built vocabulary size ({len(token_to_id)}) != target_vocab_size ({target_vocab_size})"
@@ -205,12 +210,14 @@ def resolve_vocab_output_paths(
     output_arg: Optional[str] = None,
     meta_output_arg: Optional[str] = None,
 ) -> Tuple[str, str]:
-    """Resolve vocab.json and vocab_meta.json paths without overwriting 32k defaults."""
+    """Resolve v2 vocabulary JSON and metadata paths without overwriting legacy 32k defaults."""
     tok_cfg = cfg.get("tokenizer", {})
     if output_arg is not None:
         vocab_out = str(output_arg)
     elif tok_cfg.get("vocab_path") and int(tok_cfg.get("max_vocab_size", target_vocab_size)) == target_vocab_size:
         vocab_out = str(tok_cfg["vocab_path"])
+    elif target_vocab_size == 48000:
+        vocab_out = "data/vocab_v2.json"
     elif target_vocab_size == 32000:
         vocab_out = "data/vocab.json"
     elif target_vocab_size % 1000 == 0:
@@ -245,7 +252,9 @@ def main() -> None:
 
     tok_cfg = cfg["tokenizer"]
     target_vocab_size = (
-        int(args.vocab_size) if args.vocab_size is not None else int(tok_cfg["max_vocab_size"])
+        int(args.vocab_size)
+        if args.vocab_size is not None
+        else int(tok_cfg.get("max_vocab_size", 48000))
     )
     num_docs = (
         int(args.num_docs)

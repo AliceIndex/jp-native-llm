@@ -8,11 +8,12 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from src.constants import (
+    ROLE_ARG_SLOT,
     ROLE_BOUNDARY,
     ROLE_CONTENT,
     ROLE_FUNCTION,
     ROLE_HONORIFIC,
-    ROLE_SUBJ_SLOT,
+    ROLE_TOPIC,
     SUBSPACE_FACT,
     SUBSPACE_MODALITY,
     SUBSPACE_SOCIAL,
@@ -39,12 +40,12 @@ def build_partitioned_masks(
     fact_key = (role_ids & (ROLE_CONTENT | ROLE_BOUNDARY)) != 0
     fact_allow = (causal & fact_key.unsqueeze(1)) | diag
 
-    # 2. V_social: causal & (same-clause rich roles | cross-clause SUBJ/BOUNDARY), plus diagonal
+    # 2. V_social: causal & (same-clause rich roles | cross-clause ARG_SLOT/TOPIC/BOUNDARY), plus diagonal
     same_clause = clause_span_ids.unsqueeze(2) == clause_span_ids.unsqueeze(1)
     social_same_key = (
-        role_ids & (ROLE_SUBJ_SLOT | ROLE_HONORIFIC | ROLE_FUNCTION | ROLE_BOUNDARY)
+        role_ids & (ROLE_ARG_SLOT | ROLE_TOPIC | ROLE_HONORIFIC | ROLE_FUNCTION | ROLE_BOUNDARY)
     ) != 0
-    social_cross_key = (role_ids & (ROLE_SUBJ_SLOT | ROLE_BOUNDARY)) != 0
+    social_cross_key = (role_ids & (ROLE_ARG_SLOT | ROLE_TOPIC | ROLE_BOUNDARY)) != 0
     social_key_allow = (same_clause & social_same_key.unsqueeze(1)) | (
         (~same_clause) & social_cross_key.unsqueeze(1)
     )

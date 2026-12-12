@@ -1,9 +1,9 @@
-"""SudachiPy-based IME lattice tokenizer outputting the 4-tensor ModelInputBatch contract."""
+"""SudachiPy-based IME lattice tokenizer outputting ModelInputBatch with <GA>/<WO>/<NI> slots."""
 
 import json
 from pathlib import Path
 import random
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
 from sudachipy import Dictionary, SplitMode
 import torch
@@ -12,24 +12,32 @@ from src.constants import (
     BOS_ID,
     EOS_ID,
     FIELD_ID,
+    GA_ID,
     IGNORE_INDEX,
+    NI_ID,
     PAD_ID,
     RESERVED_OFFSET,
     ROLE_BOUNDARY,
     ROLE_CONTENT,
-    ROLE_SUBJ_SLOT,
+    ROLE_GA_SLOT,
+    ROLE_NI_SLOT,
+    ROLE_TOPIC,
+    ROLE_WO_SLOT,
     SPECIAL_TOKEN_STRINGS,
-    SUBJ_ID,
     UNK_ID,
+    WO_ID,
 )
 from src.contracts import ModelInputBatch
 from src.tokenizer.rules import (
     CLAUSE_END_PUNCTUATION,
     CONJUNCTION_TRIGGERS,
     PHRASE_PAUSE_PUNCTUATION,
+    analyze_clause_missing_slots,
     classify_morpheme,
     get_conjunction_span_end,
-    has_explicit_subject_ahead,
+    infer_predicate_valence,
+    is_adnominal_predicate,
+    is_agentive_topic_head,
 )
 
 _SPLIT_MODE_MAP: Dict[str, SplitMode] = {
@@ -38,16 +46,22 @@ _SPLIT_MODE_MAP: Dict[str, SplitMode] = {
     "C": SplitMode.C,
 }
 
-_SKIP_DECODE_IDS = {PAD_ID, BOS_ID, EOS_ID, SUBJ_ID, FIELD_ID}
+_SKIP_DECODE_IDS = {PAD_ID, BOS_ID, EOS_ID, GA_ID, WO_ID, NI_ID, FIELD_ID}
+
+_ROLE_TO_SLOT_SPEC: Dict[str, Tuple[int, int, int]] = {
+    "GA": (GA_ID, ROLE_GA_SLOT, 0),
+    "WO": (WO_ID, ROLE_WO_SLOT, 1),
+    "NI": (NI_ID, ROLE_NI_SLOT, 2),
+}
 
 
 class ProposedIMETokenizer:
-    """Japanese IME-style morphological tokenizer with <SUBJ>/<FIELD> slot insertion."""
+    """Japanese IME-style morphological tokenizer with <GA>/<WO>/<NI>/<FIELD> slot insertion."""
 
     def __init__(
         self,
-        max_vocab_size: int = 32000,
-        split_mode: str = "A",
+        max_vocab_size: int = 48000,
+        split_mode: str = "B",
         freeze_vocab: bool = False,
         vocab_path: Optional[str] = None,
     ) -> None:
@@ -190,53 +204,152 @@ class ProposedIMETokenizer:
             return list(surface)
         return [surface]
 
-    def _plan_subject_drops(
-        self, morphemes: List[Any], subject_drop_prob: float
-    ) -> Dict[int, Tuple[int, int]]:
-        """Select explicit noun + subject-particle spans to drop into <SUBJ> slots."""
-        drops: Dict[int, Tuple[int, int]] = {}
+    def _split_clause_spans(self, morphemes: List[Any]) -> List[Tuple[int, int]]:
+        """Segment morpheme list into clause intervals [start, end)."""
         n = len(morphemes)
-        i = 0
-        while i < n:
-            m = morphemes[i]
-            surface = m.surface()
-            if not surface or surface.strip() == "":
-                i += 1
+        if n == 0:
+            return []
+        spans: List[Tuple[int, int]] = []
+        start = 0
+        saw_pause = False
+        idx = 0
+        while idx < n:
+            surf = morphemes[idx].surface()
+            if not surf or surf.strip() == "":
+                idx += 1
                 continue
-            pos0 = m.part_of_speech()[0] if len(m.part_of_speech()) > 0 else ""
-            role, _ = classify_morpheme(m)
-            if pos0 in {"名詞", "代名詞"} and (role & ROLE_CONTENT):
-                start_i = i
-                j = i + 1
-                while j < n:
-                    mj = morphemes[j]
-                    sj = mj.surface()
-                    if not sj or sj.strip() == "":
-                        j += 1
-                        continue
-                    p0j = mj.part_of_speech()[0] if len(mj.part_of_speech()) > 0 else ""
-                    rj, _ = classify_morpheme(mj)
-                    if p0j in {"名詞", "代名詞"} and (rj & ROLE_CONTENT):
-                        j += 1
-                        continue
-                    break
-                if j < n:
-                    mp = morphemes[j]
-                    sp = mp.surface()
-                    p0p = mp.part_of_speech()[0] if len(mp.part_of_speech()) > 0 else ""
-                    if p0p == "助詞" and sp in {"は", "が"}:
-                        if random.random() < subject_drop_prob:
-                            head_surface = morphemes[start_i].surface()
-                            sub_toks = self._resolve_sub_tokens(head_surface)
-                            target_tid = self._get_or_add_token_id(sub_toks[0])
-                            if target_tid != UNK_ID:
-                                drops[start_i] = (j, target_tid)
-                        i = j + 1
-                        continue
-                i = j
-            else:
-                i += 1
-        return drops
+            if surf in CLAUSE_END_PUNCTUATION:
+                spans.append((start, idx + 1))
+                start = idx + 1
+                saw_pause = False
+                idx += 1
+                continue
+            if saw_pause and idx > start:
+                pos0 = morphemes[idx].part_of_speech()[0] if morphemes[idx].part_of_speech() else ""
+                if pos0 == "接続詞" or get_conjunction_span_end(morphemes, idx) != -1:
+                    spans.append((start, idx))
+                    start = idx
+                    saw_pause = False
+                    continue
+            saw_pause = surf in PHRASE_PAUSE_PUNCTUATION
+            idx += 1
+
+        if start < n:
+            spans.append((start, n))
+        return spans
+
+    def _find_clause_insertion_index(
+        self, morphemes: List[Any], c_start: int, c_end: int
+    ) -> int:
+        """Find morpheme index immediately after leading conjunctions/pause punctuation."""
+        idx = c_start
+        conj_end = -1
+        while idx < c_end:
+            surf = morphemes[idx].surface()
+            if not surf or surf.strip() == "":
+                idx += 1
+                continue
+            if idx >= conj_end:
+                conj_end = get_conjunction_span_end(morphemes, idx)
+            if idx < conj_end or surf in PHRASE_PAUSE_PUNCTUATION:
+                idx += 1
+                continue
+            return idx
+        return c_end
+
+    def _plan_arg_drops(
+        self,
+        morphemes: List[Any],
+        clause_spans: List[Tuple[int, int]],
+        arg_drop_prob: float,
+    ) -> Tuple[Dict[int, Tuple[int, str, int]], Dict[int, Set[str]]]:
+        """Select explicit noun + case/topic particle spans to drop into <GA>/<WO>/<NI> slots."""
+        drops: Dict[int, Tuple[int, str, int]] = {}
+        clause_dropped_roles: Dict[int, Set[str]] = {}
+        if arg_drop_prob <= 0.0:
+            return drops, clause_dropped_roles
+
+        for c_idx, (c_start, c_end) in enumerate(clause_spans):
+            main_pred_idx, _ = infer_predicate_valence(morphemes, c_start, c_end)
+            if main_pred_idx is None:
+                continue
+
+            # Start scanning after the last adnominal predicate so relative clauses stay intact
+            scan_start = c_start
+            for k in range(c_start, main_pred_idx):
+                ksurf = morphemes[k].surface()
+                if not ksurf or ksurf.strip() == "":
+                    continue
+                kpos0 = morphemes[k].part_of_speech()[0] if morphemes[k].part_of_speech() else ""
+                if kpos0 in {"動詞", "形容詞", "形状詞"} and is_adnominal_predicate(
+                    morphemes, k, c_end
+                ):
+                    scan_start = k + 1
+                    while scan_start < main_pred_idx and (
+                        (morphemes[scan_start].part_of_speech()[0] == "助動詞")
+                        or morphemes[scan_start].surface().strip() == ""
+                    ):
+                        scan_start += 1
+
+            used_roles: Set[str] = set()
+            i = scan_start
+            while i < c_end:
+                m = morphemes[i]
+                surface = m.surface()
+                if not surface or surface.strip() == "":
+                    i += 1
+                    continue
+                pos0 = m.part_of_speech()[0] if m.part_of_speech() else ""
+                role, _ = classify_morpheme(m)
+                if pos0 in {"名詞", "代名詞"} and (role & ROLE_CONTENT):
+                    start_i = i
+                    j = i + 1
+                    while j < c_end:
+                        mj = morphemes[j]
+                        sj = mj.surface()
+                        if not sj or sj.strip() == "":
+                            j += 1
+                            continue
+                        p0j = mj.part_of_speech()[0] if mj.part_of_speech() else ""
+                        rj, _ = classify_morpheme(mj)
+                        if p0j in {"名詞", "代名詞"} and (rj & ROLE_CONTENT):
+                            j += 1
+                            continue
+                        break
+                    if j < c_end:
+                        mp = morphemes[j]
+                        sp = mp.surface()
+                        p0p = mp.part_of_speech()[0] if mp.part_of_speech() else ""
+                        p1p = mp.part_of_speech()[1] if len(mp.part_of_speech()) > 1 else ""
+                        drop_role: Optional[str] = None
+                        if p0p == "助詞" and p1p == "格助詞" and sp in {"が", "を", "に"}:
+                            drop_role = {"が": "GA", "を": "WO", "に": "NI"}[sp]
+                        elif (
+                            p0p == "助詞"
+                            and p1p == "係助詞"
+                            and sp == "は"
+                            and is_agentive_topic_head(morphemes[j - 1])
+                        ):
+                            drop_role = "GA"
+
+                        if drop_role is not None and drop_role not in used_roles:
+                            if random.random() < arg_drop_prob:
+                                head_surface = morphemes[start_i].surface()
+                                sub_toks = self._resolve_sub_tokens(head_surface)
+                                target_tid = self._get_or_add_token_id(sub_toks[0])
+                                if target_tid != UNK_ID:
+                                    drops[start_i] = (j, drop_role, target_tid)
+                                    used_roles.add(drop_role)
+                            i = j + 1
+                            continue
+                    i = j
+                else:
+                    i += 1
+
+            if used_roles:
+                clause_dropped_roles[c_idx] = used_roles
+
+        return drops, clause_dropped_roles
 
     def encode_single(
         self,
@@ -244,136 +357,139 @@ class ProposedIMETokenizer:
         max_len: int = 512,
         is_training: bool = False,
         subject_drop_prob: float = 0.5,
+        arg_drop_prob: Optional[float] = None,
     ) -> Dict[str, Any]:
-        """Encode a single text into aligned id, role, phrase, clause, token, and subj_target lists."""
+        """Encode a single text into aligned id, role, phrase, clause, token, and arg_target lists."""
         if max_len < 3:
             raise ValueError(f"max_len must be >= 3 to fit <BOS> and <EOS>, got {max_len}")
+
+        eff_drop_prob = subject_drop_prob if arg_drop_prob is None else arg_drop_prob
 
         ids: List[int] = [BOS_ID]
         roles: List[int] = [ROLE_BOUNDARY]
         phrases: List[int] = [0]
         clauses: List[int] = [0]
         tokens: List[str] = [SPECIAL_TOKEN_STRINGS[BOS_ID]]
-        subj_targets: List[int] = [IGNORE_INDEX]
+        arg_targets: List[List[int]] = [[IGNORE_INDEX, IGNORE_INDEX, IGNORE_INDEX]]
 
         phrase_id = 1
         clause_id = 1
-        pending_subj_check = True
-        clause_has_subject = False
-        clause_has_predicate = False
-        pending_field_subj_target = IGNORE_INDEX
         raw_char_count = 0
-        conj_end_idx = -1
 
         morphemes = list(self._tokenizer.tokenize(text, self._sudachi_mode))
-        dropped_spans = (
-            self._plan_subject_drops(morphemes, subject_drop_prob) if is_training else {}
+        clause_spans = self._split_clause_spans(morphemes)
+        dropped_spans, clause_dropped_roles = (
+            self._plan_arg_drops(morphemes, clause_spans, eff_drop_prob)
+            if is_training
+            else ({}, {})
         )
-        drop_until_idx = -1
 
-        for idx, m in enumerate(morphemes):
-            if idx <= drop_until_idx:
-                continue
+        def _append_slot(slot_role: str) -> None:
+            nonlocal phrase_id
+            slot_id, slot_mask, _ = _ROLE_TO_SLOT_SPEC[slot_role]
+            ids.append(slot_id)
+            roles.append(slot_mask)
+            phrases.append(phrase_id)
+            clauses.append(clause_id)
+            tokens.append(SPECIAL_TOKEN_STRINGS[slot_id])
+            arg_targets.append([IGNORE_INDEX, IGNORE_INDEX, IGNORE_INDEX])
+            phrase_id += 1
+
+        for c_idx, (c_start, c_end) in enumerate(clause_spans):
             if len(ids) >= max_len - 2:
                 break
 
-            if idx in dropped_spans:
-                particle_idx, target_tid = dropped_spans[idx]
-                ids.append(SUBJ_ID)
-                roles.append(ROLE_SUBJ_SLOT)
-                phrases.append(phrase_id)
-                clauses.append(clause_id)
-                tokens.append(SPECIAL_TOKEN_STRINGS[SUBJ_ID])
-                subj_targets.append(IGNORE_INDEX)
-                pending_field_subj_target = target_tid
-                phrase_id += 1
-                pending_subj_check = False
-                clause_has_subject = True
-                clause_has_predicate = False
-                drop_until_idx = particle_idx
-                continue
-
-            surface = m.surface()
-            if not surface or surface.strip() == "":
-                continue
-
-            pos = m.part_of_speech()
-            pos0 = pos[0] if len(pos) > 0 else ""
-            pos1 = pos[1] if len(pos) > 1 else ""
-            role, is_independent = classify_morpheme(m)
-
-            if idx >= conj_end_idx:
-                conj_end_idx = get_conjunction_span_end(morphemes, idx)
-            in_conjunction = idx < conj_end_idx
-
-            is_punct = (
-                surface in PHRASE_PAUSE_PUNCTUATION or surface in CLAUSE_END_PUNCTUATION
+            missing_roles = analyze_clause_missing_slots(morphemes, c_start, c_end)
+            already_dropped = clause_dropped_roles.get(c_idx, set())
+            roles_to_insert = [r for r in missing_roles if r not in already_dropped]
+            insert_idx = (
+                self._find_clause_insertion_index(morphemes, c_start, c_end)
+                if roles_to_insert
+                else -1
             )
+            inserted_head_slots = False
+            pending_arg_targets = [IGNORE_INDEX, IGNORE_INDEX, IGNORE_INDEX]
+            drop_until_idx = -1
 
-            # Step A: <SUBJ> insertion check (deferred across conjunctions & punctuation)
-            if pending_subj_check and not is_punct and not in_conjunction:
-                if has_explicit_subject_ahead(morphemes, idx):
-                    clause_has_subject = True
-                else:
-                    ids.append(SUBJ_ID)
-                    roles.append(ROLE_SUBJ_SLOT)
-                    phrases.append(phrase_id)
-                    clauses.append(clause_id)
-                    tokens.append(SPECIAL_TOKEN_STRINGS[SUBJ_ID])
-                    subj_targets.append(IGNORE_INDEX)
-                    phrase_id += 1
-                pending_subj_check = False
-
-            # Step B: Update phrase span ID for independent content words
-            if is_independent:
-                if not (roles[-1] & ROLE_CONTENT):
-                    phrase_id += 1
-
-            # Step C: Mark preceding content token with ROLE_SUBJ_SLOT on subject particles
-            if pos0 == "助詞" and surface in {"は", "が"}:
-                if roles[-1] & ROLE_CONTENT:
-                    roles[-1] |= ROLE_SUBJ_SLOT
-                clause_has_subject = True
-            elif pos0 == "動詞":
-                clause_has_predicate = True
-
-            # Step D: Append morpheme token (with 1-char fallback for OOV multi-char tokens)
-            sub_tokens = self._resolve_sub_tokens(surface)
-
-            for tok_str in sub_tokens:
-                if len(ids) >= max_len - 1:
+            for idx in range(c_start, c_end):
+                if idx <= drop_until_idx:
+                    continue
+                if len(ids) >= max_len - 2:
                     break
-                tid = self._get_or_add_token_id(tok_str)
-                ids.append(tid)
-                roles.append(role)
-                phrases.append(phrase_id)
-                clauses.append(clause_id)
-                tokens.append(tok_str)
-                subj_targets.append(IGNORE_INDEX)
-                raw_char_count += len(tok_str)
 
-            # Step E: Update triggers for subsequent tokens
-            if in_conjunction or pos0 == "接続詞" or surface in CONJUNCTION_TRIGGERS:
-                pending_subj_check = True
-            elif surface in PHRASE_PAUSE_PUNCTUATION:
-                if not clause_has_subject or clause_has_predicate:
-                    pending_subj_check = True
-                    clause_has_subject = False
-                    clause_has_predicate = False
-            elif surface in CLAUSE_END_PUNCTUATION:
-                if len(ids) < max_len - 1:
-                    ids.append(FIELD_ID)
-                    roles.append(ROLE_BOUNDARY)
+                if not inserted_head_slots and idx == insert_idx and roles_to_insert:
+                    for slot_role in roles_to_insert:
+                        if len(ids) >= max_len - 2:
+                            break
+                        _append_slot(slot_role)
+                    inserted_head_slots = True
+
+                if idx in dropped_spans:
+                    particle_idx, drop_role, target_tid = dropped_spans[idx]
+                    _, _, role_channel = _ROLE_TO_SLOT_SPEC[drop_role]
+                    _append_slot(drop_role)
+                    pending_arg_targets[role_channel] = target_tid
+                    drop_until_idx = particle_idx
+                    continue
+
+                m = morphemes[idx]
+                surface = m.surface()
+                if not surface or surface.strip() == "":
+                    continue
+
+                pos = m.part_of_speech()
+                pos0 = pos[0] if len(pos) > 0 else ""
+                pos1 = pos[1] if len(pos) > 1 else ""
+                role, is_independent = classify_morpheme(m)
+
+                if is_independent and not (roles[-1] & ROLE_CONTENT):
+                    phrase_id += 1
+
+                if pos0 == "助詞":
+                    if pos1 == "格助詞" and surface in {"が", "を", "に"}:
+                        if roles[-1] & ROLE_CONTENT:
+                            slot_bit = {"が": ROLE_GA_SLOT, "を": ROLE_WO_SLOT, "に": ROLE_NI_SLOT}[
+                                surface
+                            ]
+                            roles[-1] |= slot_bit
+                    elif pos1 == "係助詞" and surface == "は":
+                        if roles[-1] & ROLE_CONTENT:
+                            roles[-1] |= ROLE_TOPIC
+
+                sub_tokens = self._resolve_sub_tokens(surface)
+                for tok_str in sub_tokens:
+                    if len(ids) >= max_len - 1:
+                        break
+                    tid = self._get_or_add_token_id(tok_str)
+                    ids.append(tid)
+                    roles.append(role)
                     phrases.append(phrase_id)
                     clauses.append(clause_id)
-                    tokens.append(SPECIAL_TOKEN_STRINGS[FIELD_ID])
-                    subj_targets.append(pending_field_subj_target)
-                pending_field_subj_target = IGNORE_INDEX
-                phrase_id += 1
+                    tokens.append(tok_str)
+                    arg_targets.append([IGNORE_INDEX, IGNORE_INDEX, IGNORE_INDEX])
+                    raw_char_count += len(tok_str)
+
+                if surface in CLAUSE_END_PUNCTUATION:
+                    if len(ids) < max_len - 1:
+                        ids.append(FIELD_ID)
+                        roles.append(ROLE_BOUNDARY)
+                        phrases.append(phrase_id)
+                        clauses.append(clause_id)
+                        tokens.append(SPECIAL_TOKEN_STRINGS[FIELD_ID])
+                        arg_targets.append(list(pending_arg_targets))
+                    pending_arg_targets = [IGNORE_INDEX, IGNORE_INDEX, IGNORE_INDEX]
+                    phrase_id += 1
+                    clause_id += 1
+
+            # Advance clause_id if this clause ended at a sentence-internal conjunction boundary
+            last_non_ws = ""
+            for k in range(c_end - 1, c_start - 1, -1):
+                s = morphemes[k].surface()
+                if s and s.strip() != "":
+                    last_non_ws = s
+                    break
+            if last_non_ws and last_non_ws not in CLAUSE_END_PUNCTUATION:
                 clause_id += 1
-                pending_subj_check = True
-                clause_has_subject = False
-                clause_has_predicate = False
 
         # Termination
         ids.append(EOS_ID)
@@ -381,7 +497,7 @@ class ProposedIMETokenizer:
         phrases.append(phrase_id)
         clauses.append(clause_id)
         tokens.append(SPECIAL_TOKEN_STRINGS[EOS_ID])
-        subj_targets.append(IGNORE_INDEX)
+        arg_targets.append([IGNORE_INDEX, IGNORE_INDEX, IGNORE_INDEX])
         raw_char_count = max(raw_char_count, 1)
 
         return {
@@ -390,7 +506,7 @@ class ProposedIMETokenizer:
             "phrases": phrases,
             "clauses": clauses,
             "tokens": tokens,
-            "subj_targets": subj_targets,
+            "arg_targets": arg_targets,
             "raw_char_count": raw_char_count,
         }
 
@@ -401,6 +517,7 @@ class ProposedIMETokenizer:
         device: Union[torch.device, str] = "cpu",
         is_training: bool = False,
         subject_drop_prob: float = 0.5,
+        arg_drop_prob: Optional[float] = None,
     ) -> ModelInputBatch:
         """Encode and pad a batch of texts into a validated ModelInputBatch."""
         if not texts:
@@ -408,7 +525,11 @@ class ProposedIMETokenizer:
 
         encoded = [
             self.encode_single(
-                t, max_len=max_len, is_training=is_training, subject_drop_prob=subject_drop_prob
+                t,
+                max_len=max_len,
+                is_training=is_training,
+                subject_drop_prob=subject_drop_prob,
+                arg_drop_prob=arg_drop_prob,
             )
             for t in texts
         ]
@@ -419,7 +540,7 @@ class ProposedIMETokenizer:
         batch_phrases: List[List[int]] = []
         batch_clauses: List[List[int]] = []
         batch_tokens: List[List[str]] = []
-        batch_subj_targets: List[List[int]] = []
+        batch_arg_targets: List[List[List[int]]] = []
         raw_char_counts: List[int] = []
 
         pad_str = SPECIAL_TOKEN_STRINGS[PAD_ID]
@@ -430,12 +551,14 @@ class ProposedIMETokenizer:
             batch_phrases.append(item["phrases"] + [0] * pad_len)
             batch_clauses.append(item["clauses"] + [0] * pad_len)
             batch_tokens.append(item["tokens"] + [pad_str] * pad_len)
-            batch_subj_targets.append(item["subj_targets"] + [IGNORE_INDEX] * pad_len)
+            batch_arg_targets.append(
+                item["arg_targets"] + [[IGNORE_INDEX, IGNORE_INDEX, IGNORE_INDEX]] * pad_len
+            )
             raw_char_counts.append(item["raw_char_count"])
 
         target_device = torch.device(device)
-        subj_targets_tensor: Optional[torch.Tensor] = (
-            torch.tensor(batch_subj_targets, dtype=torch.int64, device=target_device)
+        arg_targets_tensor: Optional[torch.Tensor] = (
+            torch.tensor(batch_arg_targets, dtype=torch.int64, device=target_device)
             if is_training
             else None
         )
@@ -446,5 +569,5 @@ class ProposedIMETokenizer:
             clause_span_ids=torch.tensor(batch_clauses, dtype=torch.int32, device=target_device),
             raw_char_counts=raw_char_counts,
             tokens_str=batch_tokens,
-            subj_targets=subj_targets_tensor,
+            arg_targets=arg_targets_tensor,
         )

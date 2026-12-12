@@ -9,7 +9,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
-from src.constants import BOS_ID, EOS_ID, FIELD_ID, PAD_ID, SUBJ_ID
+from src.constants import BOS_ID, EOS_ID, FIELD_ID, GA_ID, IGNORE_INDEX, NI_ID, PAD_ID, WO_ID
 from src.contracts import ModelInputBatch, ModelOutput
 from src.model.attention import JapanesePartitionedAttention, build_partitioned_masks
 from src.model.layers import CrossSubspaceInteractionGate, RMSNorm, SwiGLUFFN
@@ -32,6 +32,7 @@ class ProposedModelConfig:
     theta_social: float = 50_000.0
     lambda_ortho: float = 0.05
     lambda_subj: float = 0.15
+    lambda_arg: float = 0.15
     use_ortho_reg: bool = True
     use_asymmetric_rope: bool = True
     use_pointer_copy: bool = True
@@ -194,18 +195,19 @@ class ProposedJapaneseLM(nn.Module):
             self.d_fact = int(round(hidden_size * fact_ratio))
             self.d_social = int(round(hidden_size * social_ratio))
             self.d_modality = hidden_size - self.d_fact - self.d_social
-        self.subj_query_proj = nn.Linear(2 * self.d_social, self.d_social, bias=False)
-        self.subj_key_proj = nn.Linear(self.d_social, self.d_social, bias=False)
-        self.subj_predictor = nn.Linear(self.d_social, vocab_size, bias=False)
-        self.pointer_scale = nn.Parameter(torch.tensor(1.0))
+        self.arg_query_weight = nn.Parameter(torch.empty(3, 2 * self.d_social, self.d_social))
+        self.arg_key_proj = nn.Linear(self.d_social, self.d_social, bias=False)
+        self.arg_predictor = nn.Linear(self.d_social, vocab_size, bias=False)
+        self.pointer_scale = nn.Parameter(torch.ones(3))
         self.apply(self._init_weights)
+        nn.init.normal_(self.arg_query_weight, mean=0.0, std=0.02)
         for layer in self.layers:
             nn.init.zeros_(layer.interaction_gate.up_proj.weight)
         if not self.use_pointer_copy:
             for param in (
-                self.subj_query_proj.weight,
-                self.subj_key_proj.weight,
-                self.subj_predictor.weight,
+                self.arg_query_weight,
+                self.arg_key_proj.weight,
+                self.arg_predictor.weight,
                 self.pointer_scale,
             ):
                 param.requires_grad_(False)
@@ -273,66 +275,94 @@ class ProposedJapaneseLM(nn.Module):
 
         hidden_states = self.final_norm(x)
         logits = self.lm_head(hidden_states)
-        if self.use_pointer_copy:
-            subj_logits = self._compute_subj_logits(hidden_states, batch)
-        else:
-            subj_logits = logits
+        arg_logits, arg_positions = self._compute_arg_logits(hidden_states, logits, batch)
         return ModelOutput(
             logits=logits,
             hidden_states=hidden_states,
-            subj_logits=subj_logits,
+            arg_logits=arg_logits,
+            arg_positions=arg_positions,
             attn_weights=last_attn_weights,
         )
 
-    def _compute_subj_logits(
+    def _compute_arg_logits(
         self,
         hidden_states: torch.Tensor,
+        logits: torch.Tensor,
         batch: ModelInputBatch,
-    ) -> torch.Tensor:
-        """Compute V_social-only <FIELD>-><SUBJ> query logits with in-context pointer copy."""
-        bsz, seq_len, _ = hidden_states.shape
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Compute sparse V_social Multi-Role Pointer logits (N_fields, 3, vocab_size) for <GA>/<WO>/<NI>."""
+        _, seq_len, _ = hidden_states.shape
         device = hidden_states.device
+
+        if batch.arg_targets is not None:
+            field_mask = (batch.input_ids == FIELD_ID) & (batch.arg_targets != IGNORE_INDEX).any(
+                dim=-1
+            )
+        else:
+            field_mask = batch.input_ids == FIELD_ID
+
+        arg_positions = field_mask.nonzero(as_tuple=False)  # (N_fields, 2)
+        if arg_positions.size(0) == 0:
+            return logits.new_empty((0, 3, self.vocab_size)), arg_positions
+
+        b_idx = arg_positions[:, 0]
+        t_idx = arg_positions[:, 1]
+
+        if not self.use_pointer_copy:
+            ablation_logits = logits[b_idx, t_idx].unsqueeze(1).expand(-1, 3, -1).contiguous()
+            return ablation_logits, arg_positions
+
         h_social = hidden_states[..., self.d_fact : self.d_fact + self.d_social]
+        h_field = h_social[b_idx, t_idx]  # (N, d_social)
+        ctx_ids = batch.input_ids[b_idx]  # (N, L)
+        ctx_clauses = batch.clause_span_ids[b_idx]  # (N, L)
+        ctx_h_social = h_social[b_idx]  # (N, L, d_social)
 
-        subj_mask = batch.input_ids == SUBJ_ID
-        causal_tril = torch.tril(
-            torch.ones(seq_len, seq_len, dtype=torch.bool, device=device)
-        ).unsqueeze(0)
-        same_clause = (
-            batch.clause_span_ids.unsqueeze(2) == batch.clause_span_ids.unsqueeze(1)
-        )
-        clause_subj = same_clause & subj_mask.unsqueeze(1) & causal_tril
-        weights = clause_subj.to(h_social.dtype)
-        weights = weights / weights.sum(dim=-1, keepdim=True).clamp(min=1.0)
-        same_clause_subj_h = torch.bmm(weights, h_social)
+        field_clause = batch.clause_span_ids[b_idx, t_idx].unsqueeze(1)  # (N, 1)
+        pos_range = torch.arange(seq_len, device=device, dtype=torch.long).unsqueeze(0)  # (1, L)
+        strict_causal = pos_range < t_idx.unsqueeze(1)  # (N, L)
+        same_clause = (ctx_clauses == field_clause) & strict_causal  # (N, L)
 
-        subj_query = self.subj_query_proj(torch.cat([h_social, same_clause_subj_h], dim=-1))
-        base_subj_logits = self.subj_predictor(subj_query)
+        slot_ids = torch.tensor((GA_ID, WO_ID, NI_ID), device=device, dtype=ctx_ids.dtype)
+        slot_match = (ctx_ids.unsqueeze(1) == slot_ids.view(1, 3, 1)) & same_clause.unsqueeze(
+            1
+        )  # (N, 3, L)
+        slot_w = slot_match.to(h_social.dtype)
+        slot_w = slot_w / slot_w.sum(dim=-1, keepdim=True).clamp(min=1.0)
+        h_slot = torch.bmm(slot_w, ctx_h_social)  # (N, 3, d_social)
 
-        subj_keys = self.subj_key_proj(h_social)
-        ptr_scores = torch.matmul(subj_query, subj_keys.transpose(-2, -1)) / math.sqrt(
+        query_in = torch.cat([h_field.unsqueeze(1).expand(-1, 3, -1), h_slot], dim=-1)
+        arg_queries = torch.einsum(
+            "nrd,rdk->nrk", query_in, self.arg_query_weight.to(query_in.dtype)
+        )  # (N, 3, d_social)
+        base_arg_logits = self.arg_predictor(arg_queries)  # (N, 3, vocab_size)
+
+        ctx_keys = self.arg_key_proj(ctx_h_social)  # (N, L, d_social)
+        ptr_scores = torch.bmm(arg_queries, ctx_keys.transpose(1, 2)) / math.sqrt(
             max(self.d_social, 1)
-        )
-        strict_causal = torch.tril(
-            torch.ones(seq_len, seq_len, dtype=torch.bool, device=device), diagonal=-1
-        ).unsqueeze(0)
+        )  # (N, 3, L)
+
         valid_key = (
-            (batch.input_ids != PAD_ID)
-            & (batch.input_ids != BOS_ID)
-            & (batch.input_ids != EOS_ID)
-            & (batch.input_ids != SUBJ_ID)
-            & (batch.input_ids != FIELD_ID)
-        ).unsqueeze(1)
-        ptr_mask = strict_causal & valid_key
-        has_valid_key = ptr_mask.any(dim=-1, keepdim=True)
+            (ctx_ids != PAD_ID)
+            & (ctx_ids != BOS_ID)
+            & (ctx_ids != EOS_ID)
+            & (ctx_ids != GA_ID)
+            & (ctx_ids != WO_ID)
+            & (ctx_ids != NI_ID)
+            & (ctx_ids != FIELD_ID)
+        )  # (N, L)
+        ptr_mask = (strict_causal & valid_key).unsqueeze(1).expand(-1, 3, -1)  # (N, 3, L)
+        has_valid_key = ptr_mask.any(dim=-1, keepdim=True)  # (N, 3, 1)
 
         safe_scores = ptr_scores.float().masked_fill(~ptr_mask, -1e4)
-        ptr_probs = F.softmax(safe_scores, dim=-1) * ptr_mask.to(torch.float32)
-        ptr_probs = ptr_probs * has_valid_key.to(torch.float32)
+        ptr_probs = (
+            F.softmax(safe_scores, dim=-1)
+            * ptr_mask.to(torch.float32)
+            * has_valid_key.to(torch.float32)
+        )  # (N, 3, L)
 
-        key_ids = batch.input_ids.unsqueeze(1).expand(bsz, seq_len, seq_len)
-        subj_logits = base_subj_logits.clone()
-        subj_logits.scatter_add_(
-            2, key_ids, (self.pointer_scale * ptr_probs).to(subj_logits.dtype)
-        )
-        return subj_logits
+        key_ids = ctx_ids.unsqueeze(1).expand(-1, 3, -1)  # (N, 3, L)
+        scaled_probs = self.pointer_scale.view(1, 3, 1).to(ptr_probs.dtype) * ptr_probs
+        arg_logits = base_arg_logits.clone()
+        arg_logits.scatter_add_(2, key_ids, scaled_probs.to(arg_logits.dtype))
+        return arg_logits, arg_positions

@@ -15,7 +15,6 @@ from scripts.run_colab_experiments import (
 )
 from scripts.run_scaleup_experiment import _create_grad_scaler, build_cosine_warmup_scheduler
 from scripts.train_compare import load_config
-from src.constants import IGNORE_INDEX, SUBJ_ID
 from src.data.pretokenized_cache import resolve_cache_path
 from src.loss.composite_loss import JapaneseCompositeLoss, compute_loss_weights
 from src.model.proposed_lm import ProposedJapaneseLM
@@ -65,9 +64,9 @@ def test_proposed_300m_config_and_parameter_count() -> None:
     embed_params = model.token_embed.weight.numel() + model.role_embed.weight.numel()
     transformer_params = sum(p.numel() for p in model.layers.parameters()) + model.final_norm.weight.numel()
     pointer_params = (
-        model.subj_query_proj.weight.numel()
-        + model.subj_key_proj.weight.numel()
-        + model.subj_predictor.weight.numel()
+        model.arg_query_weight.numel()
+        + model.arg_key_proj.weight.numel()
+        + model.arg_predictor.weight.numel()
         + model.pointer_scale.numel()
     )
     print(
@@ -82,9 +81,13 @@ def test_300m_subspace_forward_backward_and_grad_checkpointing() -> None:
     torch.manual_seed(42)
     vocab_size = 48000
     tok = ProposedIMETokenizer(max_vocab_size=vocab_size, split_mode="B", freeze_vocab=False)
-    batch = tok.batch_encode(["太郎は駅へ急いだ。しかし電車に遅れた。"], max_len=32, device="cpu")
-    subj_targets = torch.full_like(batch.input_ids, IGNORE_INDEX)
-    subj_targets[batch.input_ids == SUBJ_ID] = 32
+    batch = tok.batch_encode(
+        ["太郎は駅へ急いだ。しかし電車に遅れた。"],
+        max_len=32,
+        device="cpu",
+        is_training=True,
+        arg_drop_prob=1.0,
+    )
 
     model = ProposedJapaneseLM(
         vocab_size=vocab_size,
@@ -111,19 +114,23 @@ def test_300m_subspace_forward_backward_and_grad_checkpointing() -> None:
     out = model(batch)
     assert out.logits.shape == (1, seq_len, vocab_size)
     assert out.hidden_states.shape == (1, seq_len, 1024)
-    assert out.subj_logits.shape == (1, seq_len, vocab_size)
+    assert out.arg_logits is not None and out.arg_positions is not None
+    n_fields = out.arg_positions.shape[0]
+    assert n_fields > 0
+    assert out.arg_logits.shape == (n_fields, 3, vocab_size)
 
     loss_dict = criterion(
         out.logits,
         out.hidden_states,
         batch.input_ids,
-        subj_target_ids=subj_targets,
-        subj_logits=out.subj_logits,
+        arg_targets=batch.arg_targets,
+        arg_logits=out.arg_logits,
+        arg_positions=out.arg_positions,
         current_step=10,
     )
     loss_dict["loss"].backward()
     assert model.token_embed.weight.grad is not None
-    assert model.subj_query_proj.weight.grad is not None
+    assert model.arg_query_weight.grad is not None
 
 
 def test_pretokenized_cache_key_isolation_by_vocab(tmp_path: Path) -> None:
@@ -234,7 +241,7 @@ def test_long_run_cache_doc_scaling_and_cosine_resume(tmp_path: Path) -> None:
 
     eff_ortho_5001, _ = compute_loss_weights(
         base_ortho=0.05,
-        base_subj=0.15,
+        base_arg=0.15,
         step=5001,
         total_steps=10000,
         ortho_warmup_steps=500,

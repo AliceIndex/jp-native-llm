@@ -13,7 +13,6 @@ from scripts.run_scaleup_experiment import (
     _create_grad_scaler,
     build_cosine_warmup_scheduler,
 )
-from src.constants import IGNORE_INDEX, SUBJ_ID
 from src.loss.composite_loss import JapaneseCompositeLoss, compute_ortho_lambda
 from src.model.proposed_lm import ProposedJapaneseLM
 from src.tokenizer.ime_tokenizer import ProposedIMETokenizer
@@ -28,25 +27,43 @@ def test_ortho_warmup_linear_schedule() -> None:
 
     torch.manual_seed(0)
     tok = ProposedIMETokenizer(max_vocab_size=1024, split_mode="B", freeze_vocab=False)
-    batch = tok.batch_encode(["太郎は駅へ急いだ。"], max_len=32, device="cpu")
-    subj_targets = torch.full_like(batch.input_ids, IGNORE_INDEX)
-    subj_targets[batch.input_ids == SUBJ_ID] = 32
+    batch = tok.batch_encode(
+        ["太郎は駅へ急いだ。"], max_len=32, device="cpu", is_training=True, arg_drop_prob=1.0
+    )
 
     model = ProposedJapaneseLM(
         vocab_size=1024, hidden_size=128, num_layers=1, num_heads=4, ffn_size=256
     )
     criterion = JapaneseCompositeLoss(
-        vocab_size=1024, hidden_size=128, lambda_ortho=0.1, lambda_subj=0.15, ortho_warmup_steps=100
+        vocab_size=1024, hidden_size=128, lambda_ortho=0.1, lambda_arg=0.15, ortho_warmup_steps=100
     )
     out = model(batch)
     d0 = criterion(
-        out.logits, out.hidden_states, batch.input_ids, subj_targets, out.subj_logits, current_step=0
+        out.logits,
+        out.hidden_states,
+        batch.input_ids,
+        batch.arg_targets,
+        out.arg_logits,
+        out.arg_positions,
+        current_step=0,
     )
     d50 = criterion(
-        out.logits, out.hidden_states, batch.input_ids, subj_targets, out.subj_logits, current_step=50
+        out.logits,
+        out.hidden_states,
+        batch.input_ids,
+        batch.arg_targets,
+        out.arg_logits,
+        out.arg_positions,
+        current_step=50,
     )
     d100 = criterion(
-        out.logits, out.hidden_states, batch.input_ids, subj_targets, out.subj_logits, current_step=100
+        out.logits,
+        out.hidden_states,
+        batch.input_ids,
+        batch.arg_targets,
+        out.arg_logits,
+        out.arg_positions,
+        current_step=100,
     )
     assert float(d0["loss_ortho"].item()) > 0.0
     assert float(d0["loss"].item()) < float(d50["loss"].item()) < float(d100["loss"].item())

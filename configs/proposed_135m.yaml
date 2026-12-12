@@ -6,26 +6,32 @@ data:
       split: "train"
       text_column: "text"
       prob: 0.35
-    - name: "globis-university/aozorabunko-clean"
-      split: "train"
-      text_column: "text"
-      prob: 0.25
     - name: "izumi-lab/wikinews-ja-20230728"
       split: "train"
       text_column: "text"
       prob: 0.15
-    - name: "JINIAC/real-persona-chat" # Parquet mirror of nu-dialogue/real-persona-chat
+    - name: "nu-dialogue/real-persona-chat"
       split: "train"
-      text_column: "conversations"
+      text_column: "utterances"
       prob: 0.25
+    - name: "OpenAssistant/oasst2"
+      split: "train"
+      text_column: "text"
+      lang: "ja"
+      min_chars: 20
+      prob: 0.10
+    - name: "globis-university/aozorabunko-clean"
+      split: "train"
+      text_column: "text"
+      prob: 0.15
   val_samples: 64
   skip_train_samples: 200
   max_chars_per_doc: 1200
 tokenizer:
   type: "ime_japanese"
-  max_vocab_size: 32000
+  max_vocab_size: 48000
   split_mode: "B"
-  vocab_path: "data/vocab.json"
+  vocab_path: "data/vocab_v2.json"
 model:
   hidden_size: 768
   num_layers: 16
@@ -43,9 +49,11 @@ model:
   use_pointer_copy: true
 loss:
   lambda_ortho: 0.05
+  lambda_arg: 0.15
   lambda_subj: 0.15
   ortho_warmup_steps: 300
   ortho_late_boost: 1.5
+  arg_drop_loss_weight: 1.5
   subj_drop_loss_weight: 1.5
 training:
   micro_batch_size: 4
@@ -56,4 +64,4 @@ training:
   lr: 3.0e-4
   weight_decay: 0.01
   grad_clip: 1.0
-output_dir: "outputs/proposed_135m"
+output_dir: "outputs/proposed_v2_135m"

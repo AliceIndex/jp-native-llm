@@ -7,8 +7,11 @@ from src.constants import (
     ROLE_BOUNDARY,
     ROLE_CONTENT,
     ROLE_FUNCTION,
+    ROLE_GA_SLOT,
     ROLE_HONORIFIC,
-    ROLE_SUBJ_SLOT,
+    ROLE_NI_SLOT,
+    ROLE_TOPIC,
+    ROLE_WO_SLOT,
     SUBSPACE_FACT,
     SUBSPACE_MODALITY,
     SUBSPACE_SOCIAL,
@@ -60,22 +63,35 @@ def test_fact_mask_blocks_pure_particles() -> None:
 
 
 def test_social_mask_cross_clause_filtering() -> None:
-    # Clause 1: 0=SUBJ_SLOT, 1=HONORIFIC, 2=FUNCTION, 3=CONTENT, 4=BOUNDARY
-    # Clause 2: 5=CONTENT
+    # Clause 1: 0=GA_SLOT, 1=WO_SLOT, 2=NI_SLOT, 3=TOPIC, 4=HONORIFIC, 5=FUNCTION, 6=CONTENT, 7=BOUNDARY
+    # Clause 2: 8=CONTENT
     role_ids = torch.tensor(
-        [[ROLE_SUBJ_SLOT, ROLE_HONORIFIC, ROLE_FUNCTION, ROLE_CONTENT, ROLE_BOUNDARY, ROLE_CONTENT]],
+        [[
+            ROLE_GA_SLOT,
+            ROLE_WO_SLOT,
+            ROLE_NI_SLOT,
+            ROLE_TOPIC,
+            ROLE_HONORIFIC,
+            ROLE_FUNCTION,
+            ROLE_CONTENT,
+            ROLE_BOUNDARY,
+            ROLE_CONTENT,
+        ]],
         dtype=torch.uint8,
     )
-    clause_ids = torch.tensor([[1, 1, 1, 1, 1, 2]], dtype=torch.int32)
+    clause_ids = torch.tensor([[1, 1, 1, 1, 1, 1, 1, 1, 2]], dtype=torch.int32)
     _, social_mask, _ = build_partitioned_masks(role_ids, clause_ids, dtype=torch.float32)
 
-    row_from_clause2 = social_mask[0, 0, 5]
-    assert row_from_clause2[0] == 0.0        # SUBJ_SLOT allowed across clauses
-    assert row_from_clause2[1] < -1e30       # HONORIFIC in past clause blocked
-    assert row_from_clause2[2] < -1e30       # FUNCTION in past clause blocked
-    assert row_from_clause2[3] < -1e30       # CONTENT in past clause blocked
-    assert row_from_clause2[4] == 0.0        # BOUNDARY allowed across clauses
-    assert row_from_clause2[5] == 0.0        # diagonal allowed
+    row_from_clause2 = social_mask[0, 0, 8]
+    assert row_from_clause2[0] == 0.0        # GA_SLOT allowed across clauses
+    assert row_from_clause2[1] == 0.0        # WO_SLOT allowed across clauses
+    assert row_from_clause2[2] == 0.0        # NI_SLOT allowed across clauses
+    assert row_from_clause2[3] == 0.0        # TOPIC allowed across clauses
+    assert row_from_clause2[4] < -1e30       # HONORIFIC in past clause blocked
+    assert row_from_clause2[5] < -1e30       # FUNCTION in past clause blocked
+    assert row_from_clause2[6] < -1e30       # CONTENT in past clause blocked
+    assert row_from_clause2[7] == 0.0        # BOUNDARY allowed across clauses
+    assert row_from_clause2[8] == 0.0        # diagonal allowed
 
 
 def test_block_diagonal_orthogonality_isolation() -> None:

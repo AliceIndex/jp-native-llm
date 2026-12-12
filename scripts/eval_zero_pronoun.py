@@ -1,4 +1,4 @@
-"""Zero-pronoun subject restoration and 3-subspace disentanglement comparison script."""
+"""Multi-Role (<GA>/<WO>/<NI>) zero-pronoun restoration and 3-space disentanglement evaluator (v2)."""
 
 import argparse
 import json
@@ -9,98 +9,123 @@ import torch
 import torch.nn.functional as F
 from transformers import AutoTokenizer
 
-from src.constants import BOS_ID, EOS_ID, FIELD_ID, SUBJ_ID, UNK_ID
+from src.constants import BOS_ID, EOS_ID, FIELD_ID, GA_ID, NI_ID, PAD_ID, UNK_ID, WO_ID
 from src.model.baseline_lm import BaselineLlamaLM
 from src.model.proposed_lm import ProposedJapaneseLM
 from src.tokenizer.ime_tokenizer import ProposedIMETokenizer
 
-# Fallback Benchmark 1: Zero-pronoun completion test suite (10 cases)
-FALLBACK_ZERO_PRONOUN_CASES: List[Dict[str, Any]] = [
+_ROLE_ORDER: Tuple[str, ...] = ("GA", "WO", "NI")
+_SPECIAL_MASK_IDS: Tuple[int, ...] = (
+    PAD_ID,
+    BOS_ID,
+    EOS_ID,
+    GA_ID,
+    WO_ID,
+    NI_ID,
+    FIELD_ID,
+    UNK_ID,
+)
+_IGNORED_CANDIDATE_IDS = {PAD_ID, BOS_ID, EOS_ID, GA_ID, WO_ID, NI_ID, FIELD_ID}
+
+FALLBACK_V2_ARG_TASKS: List[Dict[str, Any]] = [
     {
-        "context": "太郎は駅へ急いだ。しかし、電車に乗り遅れた。",
-        "target_clause": "電車に乗り遅れた。",
-        "correct_subject": "太郎",
-        "distractor_subjects": ["電車", "駅"],
+        "id": "ga_01",
+        "category": "single_arg_omission",
+        "context": "佐藤は朝から図書館で資料を探していた。",
+        "target_clause": "ようやく目的の論文を見つけた。",
+        "expected_args": {"GA": "佐藤", "WO": None, "NI": None},
     },
     {
-        "context": "花子は手紙を書いた。そして、ポストに投函した。",
-        "target_clause": "ポストに投函した。",
-        "correct_subject": "花子",
-        "distractor_subjects": ["手紙", "ポスト"],
+        "id": "multi_01",
+        "category": "multi_arg_omission",
+        "context": "田中は完成した報告書を持って会議室へ向かった。",
+        "target_clause": "そこで課長に手渡した。",
+        "expected_args": {"GA": "田中", "WO": "報告書", "NI": None},
     },
     {
-        "context": "先生は教室に入った。したがって、授業が始まった。",
-        "target_clause": "授業が始まった。",
-        "correct_subject": "先生",
-        "distractor_subjects": ["教室", "授業"],
-    },
-    {
-        "context": "猫は魚を見つけた。すると、すぐに飛びついた。",
-        "target_clause": "すぐに飛びついた。",
-        "correct_subject": "猫",
-        "distractor_subjects": ["魚"],
-    },
-    {
-        "context": "社長は会議を開いた。なお、新しい計画を発表した。",
-        "target_clause": "新しい計画を発表した。",
-        "correct_subject": "社長",
-        "distractor_subjects": ["会議", "計画"],
-    },
-    {
-        "context": "雨が激しく降った。そのため、試合は中止になった。",
-        "target_clause": "試合は中止になった。",
-        "correct_subject": "雨",
-        "distractor_subjects": ["試合", "中止"],
-    },
-    {
-        "context": "兄は大学を卒業した。ところが、就職先がまだ決まらない。",
-        "target_clause": "就職先がまだ決まらない。",
-        "correct_subject": "兄",
-        "distractor_subjects": ["大学", "就職先"],
-    },
-    {
-        "context": "犬は公園を走った。また、ボールを追いかけた。",
-        "target_clause": "ボールを追いかけた。",
-        "correct_subject": "犬",
-        "distractor_subjects": ["公園", "ボール"],
-    },
-    {
-        "context": "母は夕食を作った。それから、家族を呼んだ。",
-        "target_clause": "家族を呼んだ。",
-        "correct_subject": "母",
-        "distractor_subjects": ["夕食", "家族"],
-    },
-    {
-        "context": "研究者は実験を行った。ゆえに、新しい事実を発見した。",
-        "target_clause": "新しい事実を発見した。",
-        "correct_subject": "研究者",
-        "distractor_subjects": ["実験", "事実"],
+        "id": "social_03",
+        "category": "honorific_perspective",
+        "context": "中村が佐々木に道順を尋ねた。",
+        "target_clause": "地図を書いてくれた。",
+        "expected_args": {"GA": "佐々木", "WO": None, "NI": "中村"},
     },
 ]
 
-# Fallback Benchmark 2: 3-subspace minimal pairs (8 pairs)
-FALLBACK_MINIMAL_PAIRS: List[Dict[str, str]] = [
-    {"sentence_a": "新システムを導入すると決めた。", "sentence_b": "新システムを導入する運びとなりました。"},
-    {"sentence_a": "約束の時間が来た。", "sentence_b": "約束のときが来た。"},
-    {"sentence_a": "明日までに資料を提出する。", "sentence_b": "明日までに資料を提出させていただきます。"},
-    {"sentence_a": "部長が会議に出席する。", "sentence_b": "部長が会議にご出席なさる。"},
-    {"sentence_a": "私がその仕事を引き受けた。", "sentence_b": "私がそのお仕事を拝命いたしました。"},
-    {"sentence_a": "彼は昨日ここへ来た。", "sentence_b": "あの方が昨日こちらへお越しになりました。"},
-    {"sentence_a": "この報告書を確認してください。", "sentence_b": "こちらの報告書をご確認いただけますでしょうか。"},
-    {"sentence_a": "計画は順調に進んでいる。", "sentence_b": "計画は順調に進んでいるようだ。"},
+FALLBACK_V2_DISENTANGLE_PAIRS: List[Dict[str, str]] = [
+    {
+        "id": "disentangle_01",
+        "axis": "social_shift_same_fact",
+        "base_text": "昨日、会議の議事録を共有した。",
+        "variant_text": "昨日、会議の議事録を共有いたしました。",
+        "expected_high_similarity": "V_fact",
+        "expected_shift": "V_social",
+    },
+    {
+        "id": "disentangle_02",
+        "axis": "modality_shift_same_fact",
+        "base_text": "明日の午後から雨が降る。",
+        "variant_text": "明日の午後から雨が降るかもしれない。",
+        "expected_high_similarity": "V_fact",
+        "expected_shift": "V_modality",
+    },
+    {
+        "id": "disentangle_03",
+        "axis": "fact_shift_same_social_modality",
+        "base_text": "たぶん電車が遅れていると思います。",
+        "variant_text": "たぶんシステムが停止していると思います。",
+        "expected_high_similarity": "V_social_and_modality",
+        "expected_shift": "V_fact",
+    },
 ]
+
+
+def load_benchmark_v2(
+    benchmark_path: str,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], str]:
+    """Load v2 benchmark JSON containing arg_recovery_tasks and space_disentanglement_pairs."""
+    path = Path(benchmark_path)
+    if path.exists():
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if "arg_recovery_tasks" in data:
+            arg_tasks = data.get("arg_recovery_tasks", FALLBACK_V2_ARG_TASKS)
+            pairs = data.get("space_disentanglement_pairs", FALLBACK_V2_DISENTANGLE_PAIRS)
+            return arg_tasks, pairs, str(path)
+        # Convert v1 schema on the fly if a v1 benchmark file is supplied
+        v1_cases = data.get("zero_pronoun_resolution", [])
+        converted = [
+            {
+                "id": item.get("id", f"v1_{idx}"),
+                "category": "single_arg_omission",
+                "context": _extract_prefix(item["context"], item["target_clause"]),
+                "target_clause": item["target_clause"],
+                "expected_args": {"GA": item["correct_subject"], "WO": None, "NI": None},
+            }
+            for idx, item in enumerate(v1_cases)
+        ]
+        v1_pairs = [
+            {
+                "id": f"v1_pair_{idx}",
+                "axis": "social_shift_same_fact",
+                "base_text": p["sentence_a"],
+                "variant_text": p["sentence_b"],
+                "expected_high_similarity": "V_fact",
+                "expected_shift": "V_social_and_modality",
+            }
+            for idx, p in enumerate(data.get("nuance_contrastive_pairs", []))
+        ]
+        return (
+            converted or FALLBACK_V2_ARG_TASKS,
+            v1_pairs or FALLBACK_V2_DISENTANGLE_PAIRS,
+            str(path),
+        )
+    return FALLBACK_V2_ARG_TASKS, FALLBACK_V2_DISENTANGLE_PAIRS, "built-in v2 fallback"
 
 
 def load_benchmark_data(
     benchmark_path: str,
-) -> Tuple[List[Dict[str, Any]], List[Dict[str, str]], str]:
-    path = Path(benchmark_path)
-    if path.exists():
-        data = json.loads(path.read_text(encoding="utf-8"))
-        zp_cases = data.get("zero_pronoun_resolution", FALLBACK_ZERO_PRONOUN_CASES)
-        nc_pairs = data.get("nuance_contrastive_pairs", FALLBACK_MINIMAL_PAIRS)
-        return zp_cases, nc_pairs, str(path)
-    return FALLBACK_ZERO_PRONOUN_CASES, FALLBACK_MINIMAL_PAIRS, "built-in fallback"
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], str]:
+    """Unified benchmark loader returning (tasks, pairs, source_label)."""
+    return load_benchmark_v2(benchmark_path)
 
 
 def _extract_prefix(context: str, target_clause: str) -> str:
@@ -114,9 +139,8 @@ def _candidate_token_ids_proposed(
     cand: str,
     tokenizer: ProposedIMETokenizer,
 ) -> List[int]:
-    enc = tokenizer.encode_single(cand, max_len=32)
-    ignored = {BOS_ID, EOS_ID, SUBJ_ID, FIELD_ID}
-    ids = [tid for tid in enc["ids"] if tid not in ignored]
+    enc = tokenizer.encode_single(cand, max_len=32, is_training=False)
+    ids = [tid for tid in enc["ids"] if tid not in _IGNORED_CANDIDATE_IDS]
     return ids if ids else [UNK_ID]
 
 
@@ -130,31 +154,68 @@ def _candidate_token_ids_hf(
     return ids
 
 
-def _compute_centered_disentanglement(
+def _extract_subspace_slice(
+    vec: torch.Tensor,
+    space_name: str,
+    d_fact: int,
+    d_social: int,
+) -> torch.Tensor:
+    if space_name == "V_fact":
+        return vec[:d_fact]
+    if space_name == "V_social":
+        return vec[d_fact : d_fact + d_social]
+    if space_name == "V_modality":
+        return vec[d_fact + d_social :]
+    if space_name == "V_social_and_modality":
+        return vec[d_fact:]
+    return vec[:d_fact]
+
+
+def _compute_space_disentanglement_v2(
     vecs_a: List[torch.Tensor],
     vecs_b: List[torch.Tensor],
+    pairs: List[Dict[str, str]],
     d_fact: int,
-) -> Tuple[float, float]:
+    d_social: int,
+) -> Dict[str, float]:
+    """Compute centered subspace cosine similarities for preserved vs shifted axes."""
+    if not vecs_a or not vecs_b:
+        return {
+            "preserved_space_sim": 0.0,
+            "shifted_space_sim": 0.0,
+            "disentanglement_gap": 0.0,
+        }
+
     all_vecs = torch.stack(vecs_a + vecs_b, dim=0)
     mu = all_vecs.mean(dim=0)
 
-    sim_fact_list: List[float] = []
-    sim_nonfact_list: List[float] = []
-    for va, vb in zip(vecs_a, vecs_b):
+    preserved_sims: List[float] = []
+    shifted_sims: List[float] = []
+    for va, vb, pair in zip(vecs_a, vecs_b, pairs):
         va_c = va - mu
         vb_c = vb - mu
-        sim_fact_list.append(float(F.cosine_similarity(va_c[:d_fact], vb_c[:d_fact], dim=0).item()))
-        sim_nonfact_list.append(
-            float(F.cosine_similarity(va_c[d_fact:], vb_c[d_fact:], dim=0).item())
-        )
-    return sum(sim_fact_list) / len(sim_fact_list), sum(sim_nonfact_list) / len(sim_nonfact_list)
+        high_axis = pair.get("expected_high_similarity", "V_fact")
+        shift_axis = pair.get("expected_shift", "V_social_and_modality")
+
+        va_p = _extract_subspace_slice(va_c, high_axis, d_fact, d_social)
+        vb_p = _extract_subspace_slice(vb_c, high_axis, d_fact, d_social)
+        va_s = _extract_subspace_slice(va_c, shift_axis, d_fact, d_social)
+        vb_s = _extract_subspace_slice(vb_c, shift_axis, d_fact, d_social)
+
+        preserved_sims.append(float(F.cosine_similarity(va_p, vb_p, dim=0, eps=1e-8).item()))
+        shifted_sims.append(float(F.cosine_similarity(va_s, vb_s, dim=0, eps=1e-8).item()))
+
+    avg_preserved = sum(preserved_sims) / len(preserved_sims)
+    avg_shifted = sum(shifted_sims) / len(shifted_sims)
+    return {
+        "preserved_space_sim": round(avg_preserved, 4),
+        "shifted_space_sim": round(avg_shifted, 4),
+        "disentanglement_gap": round(avg_preserved - avg_shifted, 4),
+    }
 
 
 def _select_target_field_pos(
-    context: str,
-    target_clause: str,
     ids: torch.Tensor,
-    tokenizer: ProposedIMETokenizer,
 ) -> Optional[int]:
     """Select the final closing <FIELD> slot index belonging to target_clause."""
     field_positions = (ids == FIELD_ID).nonzero(as_tuple=True)[0]
@@ -163,302 +224,369 @@ def _select_target_field_pos(
     return int(field_positions[-1].item())
 
 
-def _score_candidate_proposed(
-    log_probs: torch.Tensor,
-    cand_ids: List[int],
-    preceding_ids: set[int],
-    oov_context_penalty: float = 2.0,
-) -> float:
-    """Score candidate with 0.5*mean + 0.5*min to avoid multi-token length bias."""
-    cand_lps = log_probs[cand_ids]
-    score = 0.5 * float(cand_lps.mean().item()) + 0.5 * float(cand_lps.min().item())
-    if preceding_ids and not any(tid in preceding_ids for tid in cand_ids):
-        score -= oov_context_penalty
-    return score
-
-
-def _select_target_subj_pos(
-    context: str,
-    target_clause: str,
+def _extract_last_field_arg_logits(
+    out: Any,
     ids: torch.Tensor,
-    tokenizer: ProposedIMETokenizer,
-) -> Optional[int]:
-    """Select the <SUBJ> slot index belonging to target_clause."""
-    subj_positions = (ids == SUBJ_ID).nonzero(as_tuple=True)[0]
-    if len(subj_positions) == 0:
-        return None
+) -> Tuple[torch.Tensor, str, int]:
+    """Extract (3, vocab_size) logits at the final <FIELD> position from ModelOutput."""
+    target_pos = _select_target_field_pos(ids)
+    fallback_pos = target_pos if target_pos is not None else max(int(ids.shape[0]) - 2, 0)
 
-    prefix = _extract_prefix(context, target_clause)
-    if prefix != context:
-        p_enc = tokenizer.encode_single(prefix, max_len=256)
-        target_start_hint = max(len(p_enc["ids"]) - 2, 0)
-        after = [int(p.item()) for p in subj_positions if int(p.item()) >= target_start_hint]
-        if after:
-            return after[0]
+    arg_logits = getattr(out, "arg_logits", None)
+    arg_positions = getattr(out, "arg_positions", None)
+    if arg_logits is not None and arg_positions is not None and arg_positions.numel() > 0:
+        b0_indices = (arg_positions[:, 0] == 0).nonzero(as_tuple=True)[0]
+        if len(b0_indices) > 0:
+            b0_pos = arg_positions[b0_indices, 1]
+            best_local = int(torch.argmax(b0_pos).item())
+            chosen_row = int(b0_indices[best_local].item())
+            chosen_seq_pos = int(arg_positions[chosen_row, 1].item())
+            return arg_logits[chosen_row].float(), "multi_role_pointer", chosen_seq_pos
 
-    return int(subj_positions[-1].item())
+    fallback_logits = out.logits[0, fallback_pos].float().unsqueeze(0).expand(3, -1).clone()
+    return fallback_logits, "lm_head(fallback)", fallback_pos
 
 
-def _sequence_log_likelihood_proposed(
+def _mask_special_vocab_logits(logits_3v: torch.Tensor) -> torch.Tensor:
+    masked = logits_3v.clone()
+    vocab_size = masked.size(-1)
+    for sid in _SPECIAL_MASK_IDS:
+        if 0 <= sid < vocab_size:
+            masked[:, sid] = -1e9
+    return masked
+
+
+def _empty_metric_accumulators() -> Dict[str, Any]:
+    return {
+        "role_top1_hits": {r: 0 for r in _ROLE_ORDER},
+        "role_top3_hits": {r: 0 for r in _ROLE_ORDER},
+        "role_counts": {r: 0 for r in _ROLE_ORDER},
+        "multi_frame_hits": 0,
+        "multi_frame_total": 0,
+        "honorific_hits": 0,
+        "honorific_total": 0,
+    }
+
+
+def _finalize_arg_metrics(acc: Dict[str, Any]) -> Dict[str, float]:
+    def _safe_div(num: int, den: int) -> float:
+        return round(float(num) / float(den), 4) if den > 0 else 0.0
+
+    total_top1 = sum(acc["role_top1_hits"].values())
+    total_top3 = sum(acc["role_top3_hits"].values())
+    total_roles = sum(acc["role_counts"].values())
+
+    return {
+        "ga_top1_acc": _safe_div(acc["role_top1_hits"]["GA"], acc["role_counts"]["GA"]),
+        "wo_top1_acc": _safe_div(acc["role_top1_hits"]["WO"], acc["role_counts"]["WO"]),
+        "ni_top1_acc": _safe_div(acc["role_top1_hits"]["NI"], acc["role_counts"]["NI"]),
+        "ga_top3_acc": _safe_div(acc["role_top3_hits"]["GA"], acc["role_counts"]["GA"]),
+        "wo_top3_acc": _safe_div(acc["role_top3_hits"]["WO"], acc["role_counts"]["WO"]),
+        "ni_top3_acc": _safe_div(acc["role_top3_hits"]["NI"], acc["role_counts"]["NI"]),
+        "overall_arg_top1_acc": _safe_div(total_top1, total_roles),
+        "overall_arg_top3_acc": _safe_div(total_top3, total_roles),
+        "exact_clause_frame_acc": _safe_div(acc["multi_frame_hits"], acc["multi_frame_total"]),
+        "honorific_perspective_acc": _safe_div(acc["honorific_hits"], acc["honorific_total"]),
+    }
+
+
+@torch.no_grad()
+def eval_proposed_v2(
     model: ProposedJapaneseLM,
     tokenizer: ProposedIMETokenizer,
-    prefix: str,
-    candidate: str,
-    target_clause: str,
+    arg_tasks: List[Dict[str, Any]],
+    disentangle_pairs: List[Dict[str, str]],
     device: torch.device,
-) -> float:
-    """Compute length-normalized lm_head log-likelihood for `prefix + candidate + が + target_clause`."""
-    substituted = f"{prefix}{candidate}が{target_clause}"
-    sub_batch = tokenizer.batch_encode([substituted], max_len=256, device=device)
-    out = model(sub_batch)
-    shift_logits = out.logits[0, :-1, :].float()
-    shift_targets = sub_batch.input_ids[0, 1:]
-    log_probs = F.log_softmax(shift_logits, dim=-1)
-    token_lps = log_probs.gather(-1, shift_targets.unsqueeze(-1)).squeeze(-1)
+    verbose: bool = False,
+) -> Dict[str, float]:
+    """Evaluate ProposedJapaneseLM on v2 Multi-Role (<GA>/<WO>/<NI>) recovery and 3-space disentanglement."""
+    model.eval()
+    acc = _empty_metric_accumulators()
 
-    p_len = len(tokenizer.encode_single(prefix, max_len=256)["ids"])
-    start_pos = max(p_len - 2, 0) if prefix != substituted else 0
-    pos_mask = torch.arange(shift_targets.size(0), device=device) >= start_pos
-    valid_mask = (
-        pos_mask
-        & (shift_targets != BOS_ID)
-        & (shift_targets != EOS_ID)
-        & (shift_targets != SUBJ_ID)
-        & (shift_targets != FIELD_ID)
+    for case_idx, task in enumerate(arg_tasks, start=1):
+        full_text = f"{task['context']}{task['target_clause']}"
+        batch = tokenizer.batch_encode([full_text], max_len=256, device=device, is_training=False)
+        out = model(batch)
+        ids = batch.input_ids[0]
+
+        field_arg_logits, head_name, target_pos = _extract_last_field_arg_logits(out, ids)
+        masked_logits = _mask_special_vocab_logits(field_arg_logits)
+        k_top = min(3, masked_logits.size(-1))
+
+        expected = task.get("expected_args", {})
+        category = task.get("category", "")
+        clause_all_correct = True
+        has_active_role = False
+
+        if verbose:
+            toks = batch.tokens_str[0] if batch.tokens_str else [str(int(t)) for t in ids]
+            print(f"\n[Case {case_idx:02d}] {task.get('id', '')} ({category}) | head={head_name} | field_pos={target_pos}")
+            print(f"  Tokens: {toks}")
+
+        for role_idx, role_name in enumerate(_ROLE_ORDER):
+            gold_str = expected.get(role_name)
+            if gold_str is None:
+                continue
+            has_active_role = True
+            gold_tid = _candidate_token_ids_proposed(gold_str, tokenizer)[0]
+            top_indices = torch.topk(masked_logits[role_idx], k=k_top).indices.tolist()
+
+            top1_hit = (gold_tid != UNK_ID) and (len(top_indices) > 0) and (gold_tid == top_indices[0])
+            top3_hit = (gold_tid != UNK_ID) and (gold_tid in top_indices)
+
+            acc["role_counts"][role_name] += 1
+            if top1_hit:
+                acc["role_top1_hits"][role_name] += 1
+            else:
+                clause_all_correct = False
+            if top3_hit:
+                acc["role_top3_hits"][role_name] += 1
+
+            if category == "honorific_perspective":
+                acc["honorific_total"] += 1
+                if top1_hit:
+                    acc["honorific_hits"] += 1
+
+            if verbose:
+                top_toks = [tokenizer.id_to_token.get(int(tid), "<UNK>") for tid in top_indices]
+                mark = "OK" if top1_hit else ("TOP3" if top3_hit else "MISS")
+                print(f"  <{role_name}> gold={gold_str!r}(id={gold_tid}) pred_top3={top_toks} [{mark}]")
+
+        if category == "multi_arg_omission" and has_active_role:
+            acc["multi_frame_total"] += 1
+            if clause_all_correct:
+                acc["multi_frame_hits"] += 1
+
+    hidden_size = getattr(model, "hidden_size", 768)
+    d_fact = getattr(model, "d_fact", hidden_size // 2)
+    d_social = getattr(model, "d_social", hidden_size // 4)
+
+    vecs_a: List[torch.Tensor] = []
+    vecs_b: List[torch.Tensor] = []
+    for pair in disentangle_pairs:
+        batch = tokenizer.batch_encode(
+            [pair["base_text"], pair["variant_text"]], max_len=256, device=device, is_training=False
+        )
+        out = model(batch)
+        pair_vecs: List[torch.Tensor] = []
+        for row_idx in range(2):
+            field_pos = (batch.input_ids[row_idx] == FIELD_ID).nonzero(as_tuple=True)[0]
+            idx = int(field_pos[-1].item()) if len(field_pos) > 0 else batch.input_ids.shape[1] - 2
+            pair_vecs.append(out.hidden_states[row_idx, idx].float())
+        vecs_a.append(pair_vecs[0])
+        vecs_b.append(pair_vecs[1])
+
+    metrics = _finalize_arg_metrics(acc)
+    metrics.update(
+        _compute_space_disentanglement_v2(vecs_a, vecs_b, disentangle_pairs, d_fact, d_social)
     )
-    if not valid_mask.any():
-        return float(token_lps.mean().item())
-    return float(token_lps[valid_mask].mean().item())
+    metrics["zero_pronoun_accuracy"] = metrics["overall_arg_top1_acc"]
+    return metrics
 
 
-def _sequence_log_likelihood_baseline(
+@torch.no_grad()
+def eval_baseline_v2(
     model: BaselineLlamaLM,
     hf_tok: Any,
-    prefix: str,
-    candidate: str,
-    target_clause: str,
+    arg_tasks: List[Dict[str, Any]],
+    disentangle_pairs: List[Dict[str, str]],
     device: torch.device,
-) -> float:
-    """Compute length-normalized log-likelihood for `prefix + candidate + が + target_clause`."""
-    substituted = f"{prefix}{candidate}が{target_clause}"
-    enc = hf_tok(substituted, return_tensors="pt", truncation=True, max_length=256)
-    input_ids = enc["input_ids"].to(device)
-    logits, _ = model.forward_with_hidden(input_ids)
-    shift_logits = logits[0, :-1, :].float()
-    shift_targets = input_ids[0, 1:]
-    log_probs = F.log_softmax(shift_logits, dim=-1)
-    token_lps = log_probs.gather(-1, shift_targets.unsqueeze(-1)).squeeze(-1)
+) -> Dict[str, float]:
+    """Evaluate BaselineLlamaLM on v2 tasks via next-token logits fallback."""
+    model.eval()
+    acc = _empty_metric_accumulators()
 
-    p_ids = hf_tok.encode(prefix, add_special_tokens=False)
-    start_pos = max(len(p_ids) - 1, 0)
-    pos_mask = torch.arange(shift_targets.size(0), device=device) >= start_pos
-    if not pos_mask.any():
-        return float(token_lps.mean().item())
-    return float(token_lps[pos_mask].mean().item())
+    special_hf_ids = {
+        tid
+        for tid in (
+            getattr(hf_tok, "pad_token_id", None),
+            getattr(hf_tok, "eos_token_id", None),
+            getattr(hf_tok, "bos_token_id", None),
+            getattr(hf_tok, "unk_token_id", None),
+        )
+        if tid is not None
+    }
+    unk_hf_id = getattr(hf_tok, "unk_token_id", None)
+
+    for task in arg_tasks:
+        full_text = f"{task['context']}{task['target_clause']}"
+        enc = hf_tok(full_text, return_tensors="pt", truncation=True, max_length=256)
+        input_ids = enc["input_ids"].to(device)
+        logits, _ = model.forward_with_hidden(input_ids)
+        last_logits = logits[0, -1].float().clone()
+        vocab_size = last_logits.size(-1)
+        for sid in special_hf_ids:
+            if 0 <= int(sid) < vocab_size:
+                last_logits[int(sid)] = -1e9
+        k_top = min(3, vocab_size)
+        top_indices = torch.topk(last_logits, k=k_top).indices.tolist()
+
+        expected = task.get("expected_args", {})
+        category = task.get("category", "")
+        clause_all_correct = True
+        has_active_role = False
+
+        for role_name in _ROLE_ORDER:
+            gold_str = expected.get(role_name)
+            if gold_str is None:
+                continue
+            has_active_role = True
+            gold_tid = _candidate_token_ids_hf(gold_str, hf_tok)[0]
+            is_known = unk_hf_id is None or gold_tid != unk_hf_id
+
+            top1_hit = is_known and (len(top_indices) > 0) and (gold_tid == top_indices[0])
+            top3_hit = is_known and (gold_tid in top_indices)
+
+            acc["role_counts"][role_name] += 1
+            if top1_hit:
+                acc["role_top1_hits"][role_name] += 1
+            else:
+                clause_all_correct = False
+            if top3_hit:
+                acc["role_top3_hits"][role_name] += 1
+
+            if category == "honorific_perspective":
+                acc["honorific_total"] += 1
+                if top1_hit:
+                    acc["honorific_hits"] += 1
+
+        if category == "multi_arg_omission" and has_active_role:
+            acc["multi_frame_total"] += 1
+            if clause_all_correct:
+                acc["multi_frame_hits"] += 1
+
+    hidden_size = getattr(model, "hidden_size", 768)
+    d_fact = getattr(model, "d_fact", hidden_size // 2)
+    d_social = getattr(model, "d_social", hidden_size // 4)
+
+    vecs_a: List[torch.Tensor] = []
+    vecs_b: List[torch.Tensor] = []
+    eos_id = getattr(hf_tok, "eos_token_id", None)
+    for pair in disentangle_pairs:
+        pair_vecs: List[torch.Tensor] = []
+        for sent in (pair["base_text"], pair["variant_text"]):
+            enc = hf_tok(sent, return_tensors="pt", truncation=True, max_length=256)
+            input_ids = enc["input_ids"].to(device)
+            _, hidden_states = model.forward_with_hidden(input_ids)
+            if eos_id is not None and input_ids.shape[1] >= 2 and int(input_ids[0, -1].item()) == eos_id:
+                idx = input_ids.shape[1] - 2
+            else:
+                idx = input_ids.shape[1] - 1
+            pair_vecs.append(hidden_states[0, idx].float())
+        vecs_a.append(pair_vecs[0])
+        vecs_b.append(pair_vecs[1])
+
+    metrics = _finalize_arg_metrics(acc)
+    metrics.update(
+        _compute_space_disentanglement_v2(vecs_a, vecs_b, disentangle_pairs, d_fact, d_social)
+    )
+    metrics["zero_pronoun_accuracy"] = metrics["overall_arg_top1_acc"]
+    return metrics
 
 
 @torch.no_grad()
 def eval_proposed(
     model: ProposedJapaneseLM,
     tokenizer: ProposedIMETokenizer,
-    zp_cases: List[Dict[str, Any]],
-    nc_pairs: List[Dict[str, str]],
+    cases: List[Dict[str, Any]],
+    pairs: List[Dict[str, Any]],
     device: torch.device,
     verbose: bool = False,
 ) -> Dict[str, float]:
-    model.eval()
-    correct = 0
-    seq_correct = 0
-
-    for case_idx, item in enumerate(zp_cases, start=1):
-        context = item["context"]
-        target_clause = item["target_clause"]
-        pos_cand = item["correct_subject"]
-        neg_cands = item["distractor_subjects"]
-        prefix = _extract_prefix(context, target_clause)
-
-        batch = tokenizer.batch_encode([context], max_len=256, device=device)
-        out = model(batch)
-        ids = batch.input_ids[0]
-        target_pos = _select_target_field_pos(context, target_clause, ids, tokenizer)
-        if target_pos is None:
-            target_pos = _select_target_subj_pos(context, target_clause, ids, tokenizer)
-        if target_pos is None:
-            p_batch = tokenizer.batch_encode([prefix], max_len=256, device=device)
-            out = model(p_batch)
-            ids = p_batch.input_ids[0]
-            target_pos = max(p_batch.input_ids.shape[1] - 2, 0)
-
-        subj_logits = getattr(out, "subj_logits", None)
-        head_name = "subj_predictor"
-        if subj_logits is not None:
-            target_logits = subj_logits[0, target_pos].float()
-        elif getattr(model, "subj_predictor", None) is not None:
-            head_name = "subj_predictor"
-            subj_predictor = model.subj_predictor
-            in_dim = getattr(subj_predictor, "in_features", out.hidden_states.shape[-1])
-            subj_hidden = out.hidden_states[0, target_pos, :in_dim]
-            if hasattr(subj_predictor, "weight"):
-                subj_hidden = subj_hidden.to(subj_predictor.weight.dtype)
-            target_logits = subj_predictor(subj_hidden).float()
-        else:
-            head_name = "lm_head(fallback)"
-            target_logits = out.logits[0, target_pos].float()
-
-        log_probs = F.log_softmax(target_logits, dim=-1)
-        candidates = [pos_cand] + list(neg_cands)
-        cand_ids_list = [_candidate_token_ids_proposed(c, tokenizer) for c in candidates]
-        preceding_ids = (
-            set(tokenizer.encode_single(prefix, max_len=256)["ids"])
-            - {BOS_ID, EOS_ID, SUBJ_ID, FIELD_ID}
-            if prefix != context
-            else set(ids[:target_pos].tolist()) - {BOS_ID, EOS_ID, SUBJ_ID, FIELD_ID}
-        )
-        scores = [
-            _score_candidate_proposed(log_probs, cids, preceding_ids)
-            for cids in cand_ids_list
+    """Compatibility wrapper supporting both v2 and legacy benchmark formats."""
+    if cases and "expected_args" not in cases[0]:
+        v2_cases = [
+            {
+                "id": item.get("id", f"v1_{idx}"),
+                "category": "single_arg_omission",
+                "context": _extract_prefix(item["context"], item["target_clause"]),
+                "target_clause": item["target_clause"],
+                "expected_args": {"GA": item["correct_subject"], "WO": None, "NI": None},
+            }
+            for idx, item in enumerate(cases)
         ]
-        if scores[0] == max(scores):
-            correct += 1
+    else:
+        v2_cases = cases
 
-        seq_scores = [
-            _sequence_log_likelihood_proposed(
-                model, tokenizer, prefix, c, target_clause, device
-            )
-            for c in candidates
+    if pairs and "base_text" not in pairs[0]:
+        v2_pairs = [
+            {
+                "id": f"v1_pair_{idx}",
+                "axis": "social_shift_same_fact",
+                "base_text": p["sentence_a"],
+                "variant_text": p["sentence_b"],
+                "expected_high_similarity": "V_fact",
+                "expected_shift": "V_social_and_modality",
+            }
+            for idx, p in enumerate(pairs)
         ]
-        if seq_scores[0] == max(seq_scores):
-            seq_correct += 1
+    else:
+        v2_pairs = pairs
 
-        if verbose:
-            toks = batch.tokens_str[0] if batch.tokens_str else [str(int(t)) for t in ids]
-            top5_vals, top5_idx = torch.topk(log_probs, k=min(5, log_probs.size(0)))
-            top5_str = ", ".join(
-                f"{tokenizer.id_to_token.get(int(tid), '<UNK>')}({float(val):.3f})"
-                for val, tid in zip(top5_vals, top5_idx)
-            )
-            print(f"\n[Case {case_idx:02d}] {item.get('id', '')} | head={head_name} | target_pos={target_pos}")
-            print(f"  Tokens: {toks}")
-            print(f"  Top-5 predicted: {top5_str}")
-            for c, cids, sc, ssc in zip(candidates, cand_ids_list, scores, seq_scores):
-                c_toks = [tokenizer.id_to_token.get(tid, "<UNK>") for tid in cids]
-                tag = "*" if c == pos_cand else " "
-                print(f"  {tag} cand={c!r:<10} split={c_toks} slot_score={sc:.4f} seq_ll={ssc:.4f}")
-
-    d_fact = getattr(model, "d_fact", model.hidden_size // 2)
-    vecs_a: List[torch.Tensor] = []
-    vecs_b: List[torch.Tensor] = []
-
-    for pair in nc_pairs:
-        batch = tokenizer.batch_encode(
-            [pair["sentence_a"], pair["sentence_b"]], max_len=256, device=device
-        )
-        out = model(batch)
-
-        pair_vecs: List[torch.Tensor] = []
-        for row_idx in range(2):
-            field_pos = (batch.input_ids[row_idx] == FIELD_ID).nonzero(as_tuple=True)[0]
-            idx = int(field_pos[-1].item()) if len(field_pos) > 0 else batch.input_ids.shape[1] - 2
-            pair_vecs.append(out.hidden_states[row_idx, idx].float())
-
-        vecs_a.append(pair_vecs[0])
-        vecs_b.append(pair_vecs[1])
-
-    avg_fact, avg_nonfact = _compute_centered_disentanglement(vecs_a, vecs_b, d_fact)
-    return {
-        "zero_pronoun_accuracy": round(correct / len(zp_cases), 4),
-        "zero_pronoun_seq_accuracy": round(seq_correct / len(zp_cases), 4),
-        "sim_v_fact": round(avg_fact, 4),
-        "sim_v_social_modality": round(avg_nonfact, 4),
-        "disentanglement_gap": round(avg_fact - avg_nonfact, 4),
-    }
+    return eval_proposed_v2(model, tokenizer, v2_cases, v2_pairs, device, verbose=verbose)
 
 
 @torch.no_grad()
 def eval_baseline(
     model: BaselineLlamaLM,
     hf_tok: Any,
-    zp_cases: List[Dict[str, Any]],
-    nc_pairs: List[Dict[str, str]],
+    cases: List[Dict[str, Any]],
+    pairs: List[Dict[str, Any]],
     device: torch.device,
 ) -> Dict[str, float]:
-    model.eval()
-    correct = 0
-    seq_correct = 0
-
-    for item in zp_cases:
-        prefix = _extract_prefix(item["context"], item["target_clause"])
-        enc = hf_tok(prefix, return_tensors="pt", truncation=True, max_length=256)
-        input_ids = enc["input_ids"].to(device)
-        logits, _ = model.forward_with_hidden(input_ids)
-        log_probs = F.log_softmax(logits[0, -1].float(), dim=-1)
-
-        candidates = [item["correct_subject"]] + list(item["distractor_subjects"])
-        scores = [
-            float(log_probs[_candidate_token_ids_hf(c, hf_tok)].mean().item())
-            for c in candidates
+    """Compatibility wrapper for baseline evaluation."""
+    if cases and "expected_args" not in cases[0]:
+        v2_cases = [
+            {
+                "id": item.get("id", f"v1_{idx}"),
+                "category": "single_arg_omission",
+                "context": _extract_prefix(item["context"], item["target_clause"]),
+                "target_clause": item["target_clause"],
+                "expected_args": {"GA": item["correct_subject"], "WO": None, "NI": None},
+            }
+            for idx, item in enumerate(cases)
         ]
-        if scores[0] == max(scores):
-            correct += 1
+    else:
+        v2_cases = cases
 
-        seq_scores = [
-            _sequence_log_likelihood_baseline(
-                model, hf_tok, prefix, c, item["target_clause"], device
-            )
-            for c in candidates
+    if pairs and "base_text" not in pairs[0]:
+        v2_pairs = [
+            {
+                "id": f"v1_pair_{idx}",
+                "axis": "social_shift_same_fact",
+                "base_text": p["sentence_a"],
+                "variant_text": p["sentence_b"],
+                "expected_high_similarity": "V_fact",
+                "expected_shift": "V_social_and_modality",
+            }
+            for idx, p in enumerate(pairs)
         ]
-        if seq_scores[0] == max(seq_scores):
-            seq_correct += 1
+    else:
+        v2_pairs = pairs
 
-    d_fact = getattr(model, "d_fact", model.hidden_size // 2)
-    vecs_a: List[torch.Tensor] = []
-    vecs_b: List[torch.Tensor] = []
-
-    for pair in nc_pairs:
-        pair_vecs: List[torch.Tensor] = []
-        for sent in (pair["sentence_a"], pair["sentence_b"]):
-            enc = hf_tok(sent, return_tensors="pt", truncation=True, max_length=256)
-            input_ids = enc["input_ids"].to(device)
-            _, hidden_states = model.forward_with_hidden(input_ids)
-            eos_id = hf_tok.eos_token_id
-            if eos_id is not None and input_ids.shape[1] >= 2 and int(input_ids[0, -1].item()) == eos_id:
-                idx = input_ids.shape[1] - 2
-            else:
-                idx = input_ids.shape[1] - 1
-            pair_vecs.append(hidden_states[0, idx].float())
-
-        vecs_a.append(pair_vecs[0])
-        vecs_b.append(pair_vecs[1])
-
-    avg_fact, avg_nonfact = _compute_centered_disentanglement(vecs_a, vecs_b, d_fact)
-    return {
-        "zero_pronoun_accuracy": round(correct / len(zp_cases), 4),
-        "zero_pronoun_seq_accuracy": round(seq_correct / len(zp_cases), 4),
-        "sim_v_fact": round(avg_fact, 4),
-        "sim_v_social_modality": round(avg_nonfact, 4),
-        "disentanglement_gap": round(avg_fact - avg_nonfact, 4),
-    }
+    return eval_baseline_v2(model, hf_tok, v2_cases, v2_pairs, device)
 
 
 def load_proposed_model(
     ckpt_path: Optional[str],
     vocab_path: Optional[str],
-    zp_cases: List[Dict[str, Any]],
-    nc_pairs: List[Dict[str, str]],
+    arg_tasks: List[Dict[str, Any]],
+    disentangle_pairs: List[Dict[str, str]],
     device: torch.device,
 ) -> Tuple[ProposedJapaneseLM, ProposedIMETokenizer]:
     if vocab_path and Path(vocab_path).exists():
         tokenizer = ProposedIMETokenizer.load_vocab(vocab_path, freeze_vocab=True)
     else:
-        tokenizer = ProposedIMETokenizer(max_vocab_size=32000, split_mode="B", freeze_vocab=False)
-        for item in zp_cases:
+        tokenizer = ProposedIMETokenizer(max_vocab_size=48000, split_mode="B", freeze_vocab=False)
+        for item in arg_tasks:
             tokenizer.encode_single(item["context"])
-            tokenizer.encode_single(item["correct_subject"])
-            for d in item["distractor_subjects"]:
-                tokenizer.encode_single(d)
-        for pair in nc_pairs:
-            tokenizer.encode_single(pair["sentence_a"])
-            tokenizer.encode_single(pair["sentence_b"])
+            tokenizer.encode_single(item["target_clause"])
+            for val in item.get("expected_args", {}).values():
+                if val:
+                    tokenizer.encode_single(val)
+        for pair in disentangle_pairs:
+            tokenizer.encode_single(pair.get("base_text", pair.get("sentence_a", "")))
+            tokenizer.encode_single(pair.get("variant_text", pair.get("sentence_b", "")))
 
     if ckpt_path and Path(ckpt_path).exists():
         ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
@@ -483,7 +611,11 @@ def load_proposed_model(
         model.load_state_dict(ckpt["model_state_dict"], strict=False)
     else:
         model = ProposedJapaneseLM(
-            vocab_size=32000, hidden_size=256, num_layers=2, num_heads=4, ffn_size=512
+            vocab_size=tokenizer.max_vocab_size,
+            hidden_size=256,
+            num_layers=2,
+            num_heads=4,
+            ffn_size=512,
         ).to(device)
 
     return model, tokenizer
@@ -520,84 +652,105 @@ def load_baseline_model(
     return model, hf_tok
 
 
-def print_comparison_table(
-    baseline_res: Dict[str, float],
+def print_comparison_table_v2(
     proposed_res: Dict[str, float],
-    diff_res: Dict[str, float],
+    baseline_res: Optional[Dict[str, float]],
+    diff_res: Optional[Dict[str, float]],
     source: str,
-    num_zp: int,
-    num_nc: int,
+    num_tasks: int,
+    num_pairs: int,
 ) -> None:
-    print(f"\nBenchmark source: {source} (zero_pronoun={num_zp}, minimal_pairs={num_nc})")
-    print("-" * 68)
-    print(f"{'Metric':<26} | {'Baseline':>10} | {'Proposed':>10} | {'Diff (P-B)':>12}")
-    print("-" * 68)
-    for key in (
-        "zero_pronoun_accuracy",
-        "zero_pronoun_seq_accuracy",
-        "sim_v_fact",
-        "sim_v_social_modality",
+    metric_keys = (
+        "ga_top1_acc",
+        "wo_top1_acc",
+        "ni_top1_acc",
+        "overall_arg_top1_acc",
+        "exact_clause_frame_acc",
+        "honorific_perspective_acc",
+        "preserved_space_sim",
+        "shifted_space_sim",
         "disentanglement_gap",
-    ):
-        b_val = baseline_res[key]
-        p_val = proposed_res[key]
-        d_val = diff_res[key]
-        print(f"{key:<26} | {b_val:>10.4f} | {p_val:>10.4f} | {d_val:>+12.4f}")
-    print("-" * 68)
+    )
+    print(f"\nBenchmark source: {source} (arg_tasks={num_tasks}, disentangle_pairs={num_pairs})")
+    if baseline_res is not None and diff_res is not None:
+        print("-" * 72)
+        print(f"{'Metric':<28} | {'Baseline':>10} | {'Proposed':>10} | {'Diff (P-B)':>12}")
+        print("-" * 72)
+        for key in metric_keys:
+            b_val = baseline_res.get(key, 0.0)
+            p_val = proposed_res.get(key, 0.0)
+            d_val = diff_res.get(key, round(p_val - b_val, 4))
+            print(f"{key:<28} | {b_val:>10.4f} | {p_val:>10.4f} | {d_val:>+12.4f}")
+        print("-" * 72)
+    else:
+        print("-" * 44)
+        print(f"{'Metric':<28} | {'Proposed':>10}")
+        print("-" * 44)
+        for key in metric_keys:
+            p_val = proposed_res.get(key, 0.0)
+            print(f"{key:<28} | {p_val:>10.4f}")
+        print("-" * 44)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Evaluate Baseline vs Proposed LM on zero-pronoun resolution and 3-subspace disentanglement."
+        description="Evaluate v2 Multi-Role Pointer (<GA>/<WO>/<NI>) and 3-subspace disentanglement."
     )
     parser.add_argument("--baseline_ckpt", type=str, default="outputs/baseline_135m/model_step500.pt")
     parser.add_argument("--proposed_ckpt", type=str, default="outputs/proposed_135m/model_step500.pt")
-    parser.add_argument("--proposed_vocab", type=str, default="outputs/proposed_135m/vocab.json")
-    parser.add_argument("--benchmark_path", type=str, default="data/eval_benchmark_ja.json")
+    parser.add_argument("--proposed_vocab", type=str, default="data/vocab_v2.json")
+    parser.add_argument("--benchmark_path", type=str, default="data/eval_benchmark_ja_v2.json")
+    parser.add_argument("--output_json", type=str, default="outputs/eval_v2_results.json")
+    parser.add_argument("--skip_baseline", action="store_true")
     parser.add_argument("--verbose", action="store_true", help="Print per-case debug details.")
     args = parser.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    zp_cases, nc_pairs, source = load_benchmark_data(args.benchmark_path)
+    arg_tasks, disentangle_pairs, source = load_benchmark_v2(args.benchmark_path)
 
-    baseline_model, hf_tok = load_baseline_model(args.baseline_ckpt, device)
-    baseline_res = eval_baseline(baseline_model, hf_tok, zp_cases, nc_pairs, device)
-
-    # Free baseline VRAM before loading proposed model
-    del baseline_model
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
+    baseline_res: Optional[Dict[str, float]] = None
+    if not args.skip_baseline:
+        baseline_model, hf_tok = load_baseline_model(args.baseline_ckpt, device)
+        baseline_res = eval_baseline_v2(baseline_model, hf_tok, arg_tasks, disentangle_pairs, device)
+        del baseline_model
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
     proposed_model, prop_tok = load_proposed_model(
-        args.proposed_ckpt, args.proposed_vocab, zp_cases, nc_pairs, device
+        args.proposed_ckpt, args.proposed_vocab, arg_tasks, disentangle_pairs, device
     )
-    proposed_res = eval_proposed(
-        proposed_model, prop_tok, zp_cases, nc_pairs, device, verbose=args.verbose
-    )
-
-    diff_res = {
-        k: round(proposed_res[k] - baseline_res[k], 4)
-        for k in baseline_res
-    }
-
-    print_comparison_table(
-        baseline_res, proposed_res, diff_res, source, len(zp_cases), len(nc_pairs)
+    proposed_res = eval_proposed_v2(
+        proposed_model, prop_tok, arg_tasks, disentangle_pairs, device, verbose=args.verbose
     )
 
-    payload = {
+    diff_res: Optional[Dict[str, float]] = None
+    if baseline_res is not None:
+        diff_res = {
+            k: round(proposed_res[k] - baseline_res[k], 4)
+            for k in proposed_res
+            if k in baseline_res
+        }
+
+    print_comparison_table_v2(
+        proposed_res, baseline_res, diff_res, source, len(arg_tasks), len(disentangle_pairs)
+    )
+
+    payload: Dict[str, Any] = {
         "benchmark_source": source,
-        "num_zero_pronoun_cases": len(zp_cases),
-        "num_minimal_pairs": len(nc_pairs),
-        "baseline_ckpt": args.baseline_ckpt,
+        "num_arg_tasks": len(arg_tasks),
+        "num_disentangle_pairs": len(disentangle_pairs),
         "proposed_ckpt": args.proposed_ckpt,
-        "baseline": baseline_res,
         "proposed": proposed_res,
-        "diff_proposed_minus_baseline": diff_res,
     }
-    out_path = Path("outputs/eval_comparison.json")
+    if baseline_res is not None:
+        payload["baseline_ckpt"] = args.baseline_ckpt
+        payload["baseline"] = baseline_res
+        payload["diff_proposed_minus_baseline"] = diff_res
+
+    out_path = Path(args.output_json)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    print(f"Saved comparison results to {out_path}")
+    print(f"Saved evaluation results to {out_path}")
 
 
 if __name__ == "__main__":

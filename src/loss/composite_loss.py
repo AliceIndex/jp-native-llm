@@ -1,4 +1,4 @@
-"""Composite loss for ProposedJapaneseLM: NTP + subspace orthogonality + <SUBJ> restoration."""
+"""Composite loss for ProposedJapaneseLM: LM NTP + subspace orthogonality + Multi-Role <GA>/<WO>/<NI> loss."""
 
 from typing import Dict, Optional, Tuple
 
@@ -6,7 +6,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from src.constants import FIELD_ID, IGNORE_INDEX, PAD_ID, SUBJ_ID
+from src.constants import FIELD_ID, GA_ID, IGNORE_INDEX, NI_ID, PAD_ID, WO_ID
 
 
 def compute_ortho_lambda(
@@ -24,27 +24,33 @@ def compute_ortho_lambda(
 
 def compute_loss_weights(
     base_ortho: float,
-    base_subj: float,
-    step: int,
+    base_arg: Optional[float] = None,
+    step: int = 0,
     total_steps: int = 0,
     ortho_warmup_steps: int = 0,
     ortho_late_boost: float = 1.0,
     subj_drop_loss_weight: float = 1.0,
     late_start_ratio: float = 0.5,
+    arg_drop_loss_weight: Optional[float] = None,
+    base_subj: Optional[float] = None,
 ) -> Tuple[float, float]:
-    """Compute effective (lambda_ortho, lambda_subj) with warmup and late-phase ortho boost."""
+    """Compute effective (lambda_ortho, lambda_arg) with warmup and late-phase ortho boost."""
     eff_ortho = compute_ortho_lambda(base_ortho, step, ortho_warmup_steps)
-    eff_subj = float(base_subj) * float(subj_drop_loss_weight)
+    resolved_base_arg = 0.15 if base_arg is None and base_subj is None else (
+        base_subj if base_arg is None else base_arg
+    )
+    drop_w = subj_drop_loss_weight if arg_drop_loss_weight is None else arg_drop_loss_weight
+    eff_arg = float(resolved_base_arg) * float(drop_w)
     if ortho_late_boost > 1.0 and total_steps > 0:
         start_step = int(round(total_steps * late_start_ratio))
         if step > start_step:
             progress = min(1.0, float(step - start_step) / float(max(1, total_steps - start_step)))
             eff_ortho *= 1.0 + (float(ortho_late_boost) - 1.0) * progress
-    return eff_ortho, eff_subj
+    return eff_ortho, eff_arg
 
 
 class JapaneseCompositeLoss(nn.Module):
-    """Combined training objective preventing subspace collapse and learning zero-pronoun subjects."""
+    """Combined training objective preventing subspace collapse and learning multi-role zero pronouns."""
 
     def __init__(
         self,
@@ -61,17 +67,23 @@ class JapaneseCompositeLoss(nn.Module):
         fact_ratio: float = 0.5,
         social_ratio: float = 0.25,
         modality_ratio: float = 0.25,
+        lambda_arg: Optional[float] = None,
+        arg_drop_loss_weight: Optional[float] = None,
     ) -> None:
         super().__init__()
         self.vocab_size = vocab_size
         self.hidden_size = hidden_size
         self.lambda_ortho = lambda_ortho
-        self.lambda_subj = lambda_subj
+        self.lambda_arg = float(lambda_subj if lambda_arg is None else lambda_arg)
+        self.lambda_subj = self.lambda_arg
         self.use_ortho_reg = use_ortho_reg
         self.ortho_warmup_steps = ortho_warmup_steps
         self.total_steps = total_steps
         self.ortho_late_boost = ortho_late_boost
-        self.subj_drop_loss_weight = subj_drop_loss_weight
+        self.arg_drop_loss_weight = float(
+            subj_drop_loss_weight if arg_drop_loss_weight is None else arg_drop_loss_weight
+        )
+        self.subj_drop_loss_weight = self.arg_drop_loss_weight
         self.late_start_ratio = late_start_ratio
 
         self.d_fact = int(round(hidden_size * fact_ratio))
@@ -83,28 +95,29 @@ class JapaneseCompositeLoss(nn.Module):
                 f"({self.d_fact}, {self.d_social}, {self.d_modality}) for hidden_size={hidden_size}"
             )
 
-        self.subj_predictor = nn.Linear(self.d_fact + self.d_social, vocab_size, bias=False)
-
     def forward(
         self,
         logits: torch.Tensor,
         hidden_states: torch.Tensor,
         input_ids: torch.Tensor,
-        subj_target_ids: Optional[torch.Tensor] = None,
-        subj_logits: Optional[torch.Tensor] = None,
+        arg_targets: Optional[torch.Tensor] = None,
+        arg_logits: Optional[torch.Tensor] = None,
+        arg_positions: Optional[torch.Tensor] = None,
         current_step: Optional[int] = None,
     ) -> Dict[str, torch.Tensor]:
-        # 1. Next-Token Prediction (excluding PAD, <SUBJ>, <FIELD>)
+        # 1. Next-Token Prediction (excluding PAD, <GA>, <WO>, <NI>, <FIELD>)
         shift_logits = logits[:, :-1, :].contiguous()
         shift_targets = input_ids[:, 1:].clone()
         excluded = (
             (shift_targets == PAD_ID)
-            | (shift_targets == SUBJ_ID)
+            | (shift_targets == GA_ID)
+            | (shift_targets == WO_ID)
+            | (shift_targets == NI_ID)
             | (shift_targets == FIELD_ID)
         )
         shift_targets[excluded] = IGNORE_INDEX
 
-        loss_ntp = F.cross_entropy(
+        loss_lm = F.cross_entropy(
             shift_logits.view(-1, shift_logits.size(-1)).float(),
             shift_targets.view(-1),
             ignore_index=IGNORE_INDEX,
@@ -132,40 +145,44 @@ class JapaneseCompositeLoss(nn.Module):
         else:
             loss_ortho = logits.new_zeros((), dtype=torch.float32)
 
-        # 3. <FIELD> / <SUBJ> Transparent Subject Restoration Loss
-        loss_subj = logits.new_zeros((), dtype=torch.float32)
-        if subj_target_ids is not None:
-            subj_mask = ((input_ids == FIELD_ID) | (input_ids == SUBJ_ID)) & (
-                subj_target_ids != IGNORE_INDEX
-            )
-            if subj_mask.any():
-                if subj_logits is not None:
-                    masked_subj_logits = subj_logits[subj_mask]
-                else:
-                    subj_hidden = hidden_states[subj_mask][:, : self.d_fact + self.d_social].float()
-                    masked_subj_logits = self.subj_predictor(
-                        subj_hidden.to(self.subj_predictor.weight.dtype)
-                    )
-                loss_subj = F.cross_entropy(masked_subj_logits.float(), subj_target_ids[subj_mask])
+        # 3. Sparse Multi-Role Pointer <GA>/<WO>/<NI> Restoration Loss (zero Python loops)
+        loss_arg = logits.new_zeros((), dtype=torch.float32)
+        if (
+            arg_targets is not None
+            and arg_logits is not None
+            and arg_positions is not None
+            and arg_positions.numel() > 0
+        ):
+            b_idx = arg_positions[:, 0]
+            t_idx = arg_positions[:, 1]
+            gathered_targets = arg_targets[b_idx, t_idx]  # (N_fields, 3)
+            valid_mask = gathered_targets != IGNORE_INDEX  # (N_fields, 3)
+            if valid_mask.any():
+                loss_arg = F.cross_entropy(
+                    arg_logits[valid_mask].float(),
+                    gathered_targets[valid_mask],
+                )
 
         if current_step is not None:
-            eff_ortho, eff_subj = compute_loss_weights(
+            eff_ortho, eff_arg = compute_loss_weights(
                 self.lambda_ortho,
-                self.lambda_subj,
+                self.lambda_arg,
                 current_step,
                 total_steps=self.total_steps,
                 ortho_warmup_steps=self.ortho_warmup_steps,
                 ortho_late_boost=self.ortho_late_boost,
-                subj_drop_loss_weight=self.subj_drop_loss_weight,
+                arg_drop_loss_weight=self.arg_drop_loss_weight,
                 late_start_ratio=self.late_start_ratio,
             )
         else:
             eff_ortho = self.lambda_ortho
-            eff_subj = self.lambda_subj * self.subj_drop_loss_weight
-        total_loss = loss_ntp + eff_ortho * loss_ortho + eff_subj * loss_subj
+            eff_arg = self.lambda_arg * self.arg_drop_loss_weight
+
+        total_loss = loss_lm + eff_ortho * loss_ortho + eff_arg * loss_arg
         return {
             "loss": total_loss,
-            "loss_ntp": loss_ntp.detach(),
+            "loss_lm": loss_lm.detach(),
+            "loss_ntp": loss_lm.detach(),
             "loss_ortho": loss_ortho.detach(),
-            "loss_subj": loss_subj.detach(),
+            "loss_arg": loss_arg.detach(),
         }

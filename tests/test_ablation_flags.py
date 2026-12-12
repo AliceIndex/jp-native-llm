@@ -5,7 +5,6 @@ from pathlib import Path
 import torch
 
 from scripts.run_ablation import save_ablation_outputs
-from src.constants import IGNORE_INDEX, SUBJ_ID
 from src.loss.composite_loss import JapaneseCompositeLoss
 from src.model.proposed_lm import ProposedJapaneseLM, ProposedModelConfig
 from src.model.rope import AsymmetricJapaneseRoPE, StandardRoPE
@@ -18,15 +17,14 @@ def _make_sample_batch():
         "太郎は駅へ急いだ。しかし、電車に乗り遅れた。",
         "花子は手紙を書いた。そして、ポストに投函した。",
     ]
-    batch = tok.batch_encode(texts, max_len=64, device="cpu")
-    subj_targets = torch.full_like(batch.input_ids, IGNORE_INDEX)
-    subj_targets[batch.input_ids == SUBJ_ID] = 32
-    return batch, subj_targets
+    batch = tok.batch_encode(texts, max_len=64, device="cpu", is_training=True, arg_drop_prob=1.0)
+    assert batch.arg_targets is not None
+    return batch, batch.arg_targets
 
 
 def test_ablation_use_ortho_reg_false() -> None:
     torch.manual_seed(42)
-    batch, subj_targets = _make_sample_batch()
+    batch, arg_targets = _make_sample_batch()
     cfg = ProposedModelConfig(
         vocab_size=1024,
         hidden_size=128,
@@ -37,15 +35,19 @@ def test_ablation_use_ortho_reg_false() -> None:
     )
     model = ProposedJapaneseLM(config=cfg)
     loss_on = JapaneseCompositeLoss(
-        vocab_size=1024, hidden_size=128, lambda_ortho=0.05, lambda_subj=0.15, use_ortho_reg=True
+        vocab_size=1024, hidden_size=128, lambda_ortho=0.05, lambda_arg=0.15, use_ortho_reg=True
     )
     loss_off = JapaneseCompositeLoss(
-        vocab_size=1024, hidden_size=128, lambda_ortho=0.05, lambda_subj=0.15, use_ortho_reg=False
+        vocab_size=1024, hidden_size=128, lambda_ortho=0.05, lambda_arg=0.15, use_ortho_reg=False
     )
 
     out = model(batch)
-    d_on = loss_on(out.logits, out.hidden_states, batch.input_ids, subj_targets, out.subj_logits)
-    d_off = loss_off(out.logits, out.hidden_states, batch.input_ids, subj_targets, out.subj_logits)
+    d_on = loss_on(
+        out.logits, out.hidden_states, batch.input_ids, arg_targets, out.arg_logits, out.arg_positions
+    )
+    d_off = loss_off(
+        out.logits, out.hidden_states, batch.input_ids, arg_targets, out.arg_logits, out.arg_positions
+    )
 
     assert float(d_off["loss_ortho"].item()) == 0.0
     assert float(d_on["loss_ortho"].item()) > 0.0
@@ -60,7 +62,7 @@ def test_ablation_use_ortho_reg_false() -> None:
 
 def test_ablation_use_asymmetric_rope_false() -> None:
     torch.manual_seed(42)
-    batch, subj_targets = _make_sample_batch()
+    batch, arg_targets = _make_sample_batch()
     model_asym = ProposedJapaneseLM(
         vocab_size=1024,
         hidden_size=128,
@@ -88,7 +90,12 @@ def test_ablation_use_asymmetric_rope_false() -> None:
 
     criterion = JapaneseCompositeLoss(vocab_size=1024, hidden_size=128)
     loss_dict = criterion(
-        out_sym.logits, out_sym.hidden_states, batch.input_ids, subj_targets, out_sym.subj_logits
+        out_sym.logits,
+        out_sym.hidden_states,
+        batch.input_ids,
+        arg_targets,
+        out_sym.arg_logits,
+        out_sym.arg_positions,
     )
     loss_dict["loss"].backward()
     for p in model_sym.parameters():
@@ -99,7 +106,7 @@ def test_ablation_use_asymmetric_rope_false() -> None:
 
 def test_ablation_use_pointer_copy_false() -> None:
     torch.manual_seed(42)
-    batch, subj_targets = _make_sample_batch()
+    batch, arg_targets = _make_sample_batch()
     model_ptr = ProposedJapaneseLM(
         vocab_size=1024,
         hidden_size=128,
@@ -121,17 +128,22 @@ def test_ablation_use_pointer_copy_false() -> None:
     out_ptr = model_ptr(batch)
     out_noptr = model_noptr(batch)
 
-    assert out_noptr.subj_logits is not None
-    assert torch.allclose(out_noptr.subj_logits, out_noptr.logits)
-    assert not torch.allclose(out_ptr.subj_logits, out_noptr.subj_logits)
+    assert out_noptr.arg_logits is not None and out_noptr.arg_positions is not None
+    b_idx = out_noptr.arg_positions[:, 0]
+    t_idx = out_noptr.arg_positions[:, 1]
+    assert torch.allclose(
+        out_noptr.arg_logits, out_noptr.logits[b_idx, t_idx].unsqueeze(1).expand(-1, 3, -1)
+    )
+    assert not torch.allclose(out_ptr.arg_logits, out_noptr.arg_logits)
 
     criterion = JapaneseCompositeLoss(vocab_size=1024, hidden_size=128)
     loss_dict = criterion(
         out_noptr.logits,
         out_noptr.hidden_states,
         batch.input_ids,
-        subj_targets,
-        out_noptr.subj_logits,
+        arg_targets,
+        out_noptr.arg_logits,
+        out_noptr.arg_positions,
     )
     loss_dict["loss"].backward()
     for p in model_noptr.parameters():
