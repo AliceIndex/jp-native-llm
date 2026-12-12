@@ -46,6 +46,11 @@ def prepare_dataset_files(
         train_text_list = []
         for doc in train_stream:
             train_text_list.append(doc)
+            if len(train_text_list) % 10000 == 0:
+                print(
+                    f"[prepare_dataset] Streamed {len(train_text_list)}/{train_docs} train docs...",
+                    flush=True,
+                )
             if len(train_text_list) >= train_docs:
                 break
 

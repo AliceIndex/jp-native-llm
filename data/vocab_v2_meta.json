@@ -1,0 +1,55 @@
+{
+  "timestamp": "2026-12-13 00:52:48",
+  "num_docs_requested": 60000,
+  "seed": 42,
+  "split_mode": "B",
+  "target_vocab_size": 48000,
+  "datasets": [
+    {
+      "name": "izumi-lab/wikipedia-ja-20230720",
+      "split": "train",
+      "text_column": "text",
+      "prob": 0.35
+    },
+    {
+      "name": "izumi-lab/wikinews-ja-20230728",
+      "split": "train",
+      "text_column": "text",
+      "prob": 0.15
+    },
+    {
+      "name": "nu-dialogue/real-persona-chat",
+      "split": "train",
+      "text_column": "utterances",
+      "prob": 0.25
+    },
+    {
+      "name": "OpenAssistant/oasst2",
+      "split": "train",
+      "text_column": "text",
+      "lang": "ja",
+      "min_chars": 20,
+      "prob": 0.1
+    },
+    {
+      "name": "globis-university/aozorabunko-clean",
+      "split": "train",
+      "text_column": "text",
+      "prob": 0.15
+    }
+  ],
+  "docs_processed": 60000,
+  "total_tokens_processed": 26735185,
+  "unique_morphemes_observed": 276194,
+  "actual_vocab_size": 48000,
+  "colloquial_coverage": {
+    "total_tokens": 89,
+    "unk_tokens": 0,
+    "token_coverage_rate": 1.0
+  },
+  "literary_coverage": {
+    "total_tokens": 97,
+    "unk_tokens": 0,
+    "token_coverage_rate": 1.0
+  }
+}

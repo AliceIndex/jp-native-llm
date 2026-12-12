@@ -1,8 +1,10 @@
 """Streaming corpus loader and normalizer for mixed Japanese pretraining datasets."""
 
+import json
+from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
-from datasets import interleave_datasets, load_dataset
+from datasets import IterableDataset, interleave_datasets, load_dataset
 
 DEFAULT_V2_DATASETS: List[Dict[str, Any]] = [
     {
@@ -190,6 +192,46 @@ def load_and_normalize_stream(
     lang = entry.get("lang")
     min_chars = entry.get("min_chars")
     data_files = entry.get("data_files")
+
+    if dataset_loader is None and lang is not None and data_files is None:
+        safe_name = name.replace("/", "__").replace("\\", "__")
+        min_len = int(min_chars) if min_chars is not None else 0
+        cache_file = Path("outputs/stream_cache") / f"{safe_name}_{split}_{lang}_min{min_len}.json"
+        if cache_file.is_file():
+            cached_texts: List[str] = json.loads(cache_file.read_text(encoding="utf-8"))
+            print(
+                f"[stream_loader] Loaded {len(cached_texts)} cached '{name}' docs (lang={lang}) from {cache_file}",
+                flush=True,
+            )
+        else:
+            print(
+                f"[stream_loader] Materializing filtered '{name}' (lang={lang}, min_chars={min_len}) once...",
+                flush=True,
+            )
+            raw_ds = load_dataset(name, split=split, streaming=True)
+            cached_texts = []
+            for row in raw_ds:
+                if is_valid_filtered_row(row, text_col=text_col, lang=lang, min_chars=min_len):
+                    if text_col in ("conversations", "utterances") or isinstance(row.get(text_col), list):
+                        txt = format_dialogue_session(row, text_col)
+                    else:
+                        txt = str(row.get(text_col) or "").strip()
+                    if txt:
+                        cached_texts.append(txt)
+            if not cached_texts:
+                raise ValueError(f"No rows matched lang={lang!r} in '{name}'")
+            cache_file.parent.mkdir(parents=True, exist_ok=True)
+            cache_file.write_text(json.dumps(cached_texts, ensure_ascii=False), encoding="utf-8")
+            print(
+                f"[stream_loader] Cached {len(cached_texts)} filtered docs for '{name}' -> {cache_file}",
+                flush=True,
+            )
+
+        def _cached_gen(texts: List[str]) -> Iterable[Dict[str, str]]:
+            for t in texts:
+                yield {"text": t}
+
+        return IterableDataset.from_generator(_cached_gen, gen_kwargs={"texts": cached_texts})
 
     try:
         if data_files is not None:

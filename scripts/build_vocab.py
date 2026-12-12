@@ -9,7 +9,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from sudachipy import Dictionary, SplitMode
 
-from scripts.train_compare import load_config, set_seed
+from train_compare import load_config, set_seed
 from src.constants import RESERVED_OFFSET, SPECIAL_TOKEN_STRINGS, UNK_ID
 from src.data.stream_loader import build_interleaved_stream
 from src.tokenizer.ime_tokenizer import ProposedIMETokenizer
@@ -272,7 +272,8 @@ def main() -> None:
 
     print(
         f"[build_vocab] Streaming up to {num_docs} docs "
-        f"(seed={args.seed}, target_vocab_size={target_vocab_size}, split_mode={split_mode})..."
+        f"(seed={args.seed}, target_vocab_size={target_vocab_size}, split_mode={split_mode})...",
+        flush=True,
     )
     ds = build_interleaved_stream(cfg)
     sampled_texts: List[str] = []
@@ -280,6 +281,8 @@ def main() -> None:
         txt = (row.get("text") or "").strip()
         if len(txt) >= 20:
             sampled_texts.append(txt[:max_chars])
+            if len(sampled_texts) % 10000 == 0:
+                print(f"[build_vocab] Sampled {len(sampled_texts)}/{num_docs} docs...", flush=True)
             if len(sampled_texts) >= num_docs:
                 break
 

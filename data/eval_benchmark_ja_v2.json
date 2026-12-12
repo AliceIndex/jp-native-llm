@@ -1,179 +1,179 @@
 {
-  "version": "2.0",
-  "description": "v2 述語中心・必須格スロット(<GA>/<WO>/<NI>)および3空間分離評価ベンチマーク",
-  "arg_recovery_tasks": [
-    {
-      "id": "ga_01",
-      "category": "single_arg_omission",
-      "context": "佐藤は朝から図書館で資料を探していた。",
-      "target_clause": "ようやく目的の論文を見つけた。",
-      "expected_args": {
-        "GA": "佐藤",
-        "WO": null,
-        "NI": null
-      },
-      "note": "単純なガ格（動作主）省略の文脈追跡"
-    },
-    {
-      "id": "wo_01",
-      "category": "single_arg_omission",
-      "context": "机の上に新しい企画書が置いてある。",
-      "target_clause": "部長がさっき確認したらしい。",
-      "expected_args": {
-        "GA": null,
-        "WO": "企画書",
-        "NI": null
-      },
-      "note": "ガ格（部長）は明示されており、ヲ格（企画書）のみが省略されたケース"
-    },
-    {
-      "id": "ni_01",
-      "category": "single_arg_omission",
-      "context": "駅前に新しいカフェがオープンした。",
-      "target_clause": "週末に友達と行くつもりだ。",
-      "expected_args": {
-        "GA": null,
-        "WO": null,
-        "NI": "カフェ"
-      },
-      "note": "移動動詞『行く』の着点（ニ格）省略の復元"
-    },
-    {
-      "id": "topic_vs_ga_01",
-      "category": "single_arg_omission",
-      "context": "あの古いサーバーは来月廃棄する予定だ。",
-      "target_clause": "インフラ担当がすでにデータを移行した。",
-      "expected_args": {
-        "GA": null,
-        "WO": "サーバー",
-        "NI": null
-      },
-      "note": "前文の主題『サーバーは』が後続節のヲ格（対象）として引き継がれるケース"
-    },
-    {
-      "id": "multi_01",
-      "category": "multi_arg_omission",
-      "context": "田中は完成した報告書を持って会議室へ向かった。",
-      "target_clause": "そこで課長に手渡した。",
-      "expected_args": {
-        "GA": "田中",
-        "WO": "報告書",
-        "NI": null
-      },
-      "note": "ニ格（課長に）のみ明示され、ガ格（田中）とヲ格（報告書）が同時省略"
-    },
-    {
-      "id": "multi_02",
-      "category": "multi_arg_omission",
-      "context": "鈴木が後輩の山田に新しいツールの使い方を説明している。",
-      "target_clause": "とても丁寧に教えた。",
-      "expected_args": {
-        "GA": "鈴木",
-        "WO": "使い方",
-        "NI": "山田"
-      },
-      "note": "二重目的語動詞『教える』におけるガ・ヲ・ニの三重省略"
-    },
-    {
-      "id": "multi_03",
-      "category": "multi_arg_omission",
-      "context": "注文していた参考書が今朝届いた。弟が欲しがっていたので、",
-      "target_clause": "さっきあげたよ。",
-      "expected_args": {
-        "GA": "私",
-        "WO": "参考書",
-        "NI": "弟"
-      },
-      "note": "対話文における一人称ガ格＋ヲ格＋ニ格の三重省略（話者視点の補完）"
-    },
-    {
-      "id": "multi_04",
-      "category": "multi_arg_omission",
-      "context": "昨日、先輩から珍しいコーヒー豆をもらった。",
-      "target_clause": "今朝さっそく淹れてみた。",
-      "expected_args": {
-        "GA": "私",
-        "WO": "コーヒー豆",
-        "NI": null
-      },
-      "note": "授受構文『〜から〜をもらった』からの動作主転換とヲ格引き継ぎ"
-    },
-    {
-      "id": "social_01",
-      "category": "honorific_perspective",
-      "context": "高橋社長と新人の木村が応接室で話している。",
-      "target_clause": "来週の出張日程についておっしゃった。",
-      "expected_args": {
-        "GA": "高橋",
-        "WO": null,
-        "NI": null
-      },
-      "note": "尊敬語『おっしゃる』により動作主が目上の人物（高橋）に一意決定される"
-    },
-    {
-      "id": "social_02",
-      "category": "honorific_perspective",
-      "context": "高橋社長と新人の木村が応接室で話している。",
-      "target_clause": "資料の修正案を拝見した。",
-      "expected_args": {
-        "GA": "木村",
-        "WO": null,
-        "NI": null
-      },
-      "note": "謙譲語『拝見する』により動作主が目下の人物（木村）に反転する"
-    },
-    {
-      "id": "social_03",
-      "category": "honorific_perspective",
-      "context": "中村が佐々木に道順を尋ねた。",
-      "target_clause": "地図を書いてくれた。",
-      "expected_args": {
-        "GA": "佐々木",
-        "WO": null,
-        "NI": "中村"
-      },
-      "note": "授受補助動詞『〜てくれた』により、書き手（GA）が佐々木、受け手（NI）が中村に決まる"
-    },
-    {
-      "id": "social_04",
-      "category": "honorific_perspective",
-      "context": "中村が佐々木に道順を尋ねた。",
-      "target_clause": "お礼に缶コーヒーを買ってあげた。",
-      "expected_args": {
-        "GA": "中村",
-        "WO": null,
-        "NI": "佐々木"
-      },
-      "note": "授受補助動詞『〜てあげた』により、買い手（GA）が中村、受け手（NI）が佐々木になる"
-    }
-  ],
-  "space_disentanglement_pairs": [
-    {
-      "id": "disentangle_01",
-      "axis": "social_shift_same_fact",
-      "base_text": "昨日、会議の議事録を共有した。",
-      "variant_text": "昨日、会議の議事録を共有いたしました。",
-      "expected_high_similarity": "V_fact",
-      "expected_shift": "V_social",
-      "note": "事実は同一で、常体から謙譲語・丁寧体（V_social）のみが変化"
-    },
-    {
-      "id": "disentangle_02",
-      "axis": "modality_shift_same_fact",
-      "base_text": "明日の午後から雨が降る。",
-      "variant_text": "明日の午後から雨が降るかもしれない。",
-      "expected_high_similarity": "V_fact",
-      "expected_shift": "V_modality",
-      "note": "事実は同一で、断定から推量モダリティ（V_modality）のみが変化"
-    },
-    {
-      "id": "disentangle_03",
-      "axis": "fact_shift_same_social_modality",
-      "base_text": "たぶん電車が遅れていると思います。",
-      "variant_text": "たぶんシステムが停止していると思います。",
-      "expected_high_similarity": "V_social_and_modality",
-      "expected_shift": "V_fact",
-      "note": "敬語と推量表現（たぶん〜と思います）は同一で、事実内容（V_fact）のみが変化"
-    }
-  ]
+	"version": "2.0",
+	"description": "v2 述語中心・必須格スロット(<GA>/<WO>/<NI>)および3空間分離評価ベンチマーク",
+	"arg_recovery_tasks": [
+		{
+			"id": "ga_01",
+			"category": "single_arg_omission",
+			"context": "佐藤は朝から図書館で資料を探していた。",
+			"target_clause": "ようやく目的の論文を見つけた。",
+			"expected_args": {
+				"GA": "佐藤",
+				"WO": null,
+				"NI": null
+			},
+			"note": "単純なガ格（動作主）省略の文脈追跡"
+		},
+		{
+			"id": "wo_01",
+			"category": "single_arg_omission",
+			"context": "机の上に新しい企画書が置いてある。",
+			"target_clause": "部長がさっき確認したらしい。",
+			"expected_args": {
+				"GA": null,
+				"WO": "企画書",
+				"NI": null
+			},
+			"note": "ガ格（部長）は明示されており、ヲ格（企画書）のみが省略されたケース"
+		},
+		{
+			"id": "ni_01",
+			"category": "single_arg_omission",
+			"context": "駅前に新しいカフェがオープンした。",
+			"target_clause": "週末に友達と行くつもりだ。",
+			"expected_args": {
+				"GA": null,
+				"WO": null,
+				"NI": "カフェ"
+			},
+			"note": "移動動詞『行く』の着点（ニ格）省略の復元"
+		},
+		{
+			"id": "topic_vs_ga_01",
+			"category": "single_arg_omission",
+			"context": "あの古いサーバーは来月廃棄する予定だ。",
+			"target_clause": "インフラ担当がすでにデータを移行した。",
+			"expected_args": {
+				"GA": null,
+				"WO": "サーバー",
+				"NI": null
+			},
+			"note": "前文の主題『サーバーは』が後続節のヲ格（対象）として引き継がれるケース"
+		},
+		{
+			"id": "multi_01",
+			"category": "multi_arg_omission",
+			"context": "田中は完成した報告書を持って会議室へ向かった。",
+			"target_clause": "そこで課長に手渡した。",
+			"expected_args": {
+				"GA": "田中",
+				"WO": "報告書",
+				"NI": null
+			},
+			"note": "ニ格（課長に）のみ明示され、ガ格（田中）とヲ格（報告書）が同時省略"
+		},
+		{
+			"id": "multi_02",
+			"category": "multi_arg_omission",
+			"context": "鈴木が後輩の山田に新しいツールの使い方を説明している。",
+			"target_clause": "とても丁寧に教えた。",
+			"expected_args": {
+				"GA": "鈴木",
+				"WO": "使い方",
+				"NI": "山田"
+			},
+			"note": "二重目的語動詞『教える』におけるガ・ヲ・ニの三重省略"
+		},
+		{
+			"id": "multi_03",
+			"category": "multi_arg_omission",
+			"context": "注文していた参考書が今朝届いた。弟が欲しがっていたので、",
+			"target_clause": "さっきあげたよ。",
+			"expected_args": {
+				"GA": "私",
+				"WO": "参考書",
+				"NI": "弟"
+			},
+			"note": "対話文における一人称ガ格＋ヲ格＋ニ格の三重省略（話者視点の補完）"
+		},
+		{
+			"id": "multi_04",
+			"category": "multi_arg_omission",
+			"context": "昨日、先輩から珍しいコーヒー豆をもらった。",
+			"target_clause": "今朝さっそく淹れてみた。",
+			"expected_args": {
+				"GA": "私",
+				"WO": "コーヒー豆",
+				"NI": null
+			},
+			"note": "授受構文『〜から〜をもらった』からの動作主転換とヲ格引き継ぎ"
+		},
+		{
+			"id": "social_01",
+			"category": "honorific_perspective",
+			"context": "高橋社長と新人の木村が応接室で話している。",
+			"target_clause": "来週の出張日程についておっしゃった。",
+			"expected_args": {
+				"GA": "高橋",
+				"WO": null,
+				"NI": null
+			},
+			"note": "尊敬語『おっしゃる』により動作主が目上の人物（高橋）に一意決定される"
+		},
+		{
+			"id": "social_02",
+			"category": "honorific_perspective",
+			"context": "高橋社長と新人の木村が応接室で話している。",
+			"target_clause": "資料の修正案を拝見した。",
+			"expected_args": {
+				"GA": "木村",
+				"WO": null,
+				"NI": null
+			},
+			"note": "謙譲語『拝見する』により動作主が目下の人物（木村）に反転する"
+		},
+		{
+			"id": "social_03",
+			"category": "honorific_perspective",
+			"context": "中村が佐々木に道順を尋ねた。",
+			"target_clause": "地図を書いてくれた。",
+			"expected_args": {
+				"GA": "佐々木",
+				"WO": null,
+				"NI": "中村"
+			},
+			"note": "授受補助動詞『〜てくれた』により、書き手（GA）が佐々木、受け手（NI）が中村に決まる"
+		},
+		{
+			"id": "social_04",
+			"category": "honorific_perspective",
+			"context": "中村が佐々木に道順を尋ねた。",
+			"target_clause": "お礼に缶コーヒーを買ってあげた。",
+			"expected_args": {
+				"GA": "中村",
+				"WO": null,
+				"NI": "佐々木"
+			},
+			"note": "授受補助動詞『〜てあげた』により、買い手（GA）が中村、受け手（NI）が佐々木になる"
+		}
+	],
+	"space_disentanglement_pairs": [
+		{
+			"id": "disentangle_01",
+			"axis": "social_shift_same_fact",
+			"base_text": "昨日、会議の議事録を共有した。",
+			"variant_text": "昨日、会議の議事録を共有いたしました。",
+			"expected_high_similarity": "V_fact",
+			"expected_shift": "V_social",
+			"note": "事実は同一で、常体から謙譲語・丁寧体（V_social）のみが変化"
+		},
+		{
+			"id": "disentangle_02",
+			"axis": "modality_shift_same_fact",
+			"base_text": "明日の午後から雨が降る。",
+			"variant_text": "明日の午後から雨が降るかもしれない。",
+			"expected_high_similarity": "V_fact",
+			"expected_shift": "V_modality",
+			"note": "事実は同一で、断定から推量モダリティ（V_modality）のみが変化"
+		},
+		{
+			"id": "disentangle_03",
+			"axis": "fact_shift_same_social_modality",
+			"base_text": "たぶん電車が遅れていると思います。",
+			"variant_text": "たぶんシステムが停止していると思います。",
+			"expected_high_similarity": "V_social_and_modality",
+			"expected_shift": "V_fact",
+			"note": "敬語と推量表現（たぶん〜と思います）は同一で、事実内容（V_fact）のみが変化"
+		}
+	]
 }
