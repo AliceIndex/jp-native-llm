@@ -201,6 +201,7 @@ def test_eval_baseline_v2_fallback_and_comparison(capsys) -> None:
         "wo_top1_acc",
         "ni_top1_acc",
         "overall_arg_top1_acc",
+        "context_constrained_top1_acc",
         "exact_clause_frame_acc",
         "honorific_perspective_acc",
         "disentanglement_gap",
@@ -212,5 +213,62 @@ def test_eval_baseline_v2_fallback_and_comparison(capsys) -> None:
     )
     captured = capsys.readouterr().out
     assert "overall_arg_top1_acc" in captured
+    assert "context_constrained_top1_acc" in captured
     assert "exact_clause_frame_acc" in captured
     assert "disentanglement_gap" in captured
+
+
+def test_eval_v2_compound_split_and_context_constrained_acc() -> None:
+    tok = ProposedIMETokenizer(max_vocab_size=4096, split_mode="B", freeze_vocab=False)
+    # Register single characters "企", "画", "書" and words in sentence, NOT compound "企画書"
+    tok.encode_single("企画を計画して書いた。机の上に新しい本がある。部長が確認した。それを見た。")
+    tok.freeze_vocab = True
+    assert "企画書" not in tok.token_to_id
+    head_char_id = tok.token_to_id["企"]
+    oov_freq_id = tok.token_to_id["それ"]
+
+    task = {
+        "id": "wo_01_compound",
+        "category": "single_arg_omission",
+        "context": "机の上に新しい企画書が置いてある。",
+        "target_clause": "部長がさっき確認したらしい。",
+        "expected_args": {"GA": None, "WO": "企画書", "NI": None},
+    }
+    pairs = [
+        {
+            "id": "p1",
+            "base_text": "机の上に新しい企画書が置いてある。",
+            "variant_text": "机の上に新しい企画書が置いてあります。",
+            "expected_high_similarity": "V_fact",
+            "expected_shift": "V_social",
+        }
+    ]
+    vocab_size = tok.max_vocab_size
+
+    class DummyCompoundModel(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.hidden_size = 16
+            self.d_fact = 8
+            self.d_social = 4
+
+        def forward(self, batch):
+            bsz, seq_len = batch.input_ids.shape
+            logits = torch.zeros(bsz, seq_len, vocab_size)
+            hidden_states = torch.randn(bsz, seq_len, 16)
+            field_positions = (batch.input_ids == FIELD_ID).nonzero(as_tuple=False)
+            arg_logits = torch.zeros(field_positions.shape[0], 3, vocab_size)
+            # Out-of-context distractor beats head_char globally, while head_char wins in-context
+            arg_logits[:, 1, oov_freq_id] = 12.0
+            arg_logits[:, 1, head_char_id] = 8.0
+            return ModelOutput(
+                logits=logits,
+                hidden_states=hidden_states,
+                arg_logits=arg_logits,
+                arg_positions=field_positions,
+            )
+
+    res = eval_proposed_v2(DummyCompoundModel(), tok, [task], pairs, torch.device("cpu"))
+    assert res["wo_top1_acc"] == 0.0
+    assert res["wo_top3_acc"] == 1.0
+    assert res["context_constrained_top1_acc"] == 1.0

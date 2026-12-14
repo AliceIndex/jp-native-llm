@@ -116,3 +116,40 @@ def test_bpc_calculation_consistency() -> None:
     total_chars = 50
     expected_bpc = total_nats / (total_chars * math.log(2.0))
     assert math.isclose(compute_bpc(total_nats, total_chars), expected_bpc, rel_tol=1e-9)
+
+
+def test_pointer_dominant_content_filtering() -> None:
+    torch.manual_seed(7)
+    tokenizer = ProposedIMETokenizer(max_vocab_size=1024, split_mode="B", freeze_vocab=False)
+    text = "佐藤は図書館で本を借りた。ようやく読んだ。"
+    batch = tokenizer.batch_encode([text], max_len=64, device="cpu", is_training=False)
+
+    model = ProposedJapaneseLM(
+        vocab_size=1024,
+        hidden_size=128,
+        num_layers=2,
+        num_heads=4,
+        ffn_size=256,
+    )
+    assert torch.all(model.pointer_scale >= 5.0)
+    assert torch.all(0.10 * torch.sigmoid(model.base_arg_gate) < 0.05)
+
+    model.eval()
+    with torch.no_grad():
+        out = model(batch)
+
+    assert out.arg_logits is not None and out.arg_positions is not None
+    last_ga_logits = out.arg_logits[-1, 0].float()
+
+    sato_id = tokenizer.token_to_id["佐藤"]
+    hon_id = tokenizer.token_to_id["本"]
+    ha_id = tokenizer.token_to_id["は"]
+    wo_p_id = tokenizer.token_to_id["を"]
+    period_id = tokenizer.token_to_id["。"]
+
+    # Content words in context receive substantial pointer logits; particles/punctuation are masked
+    assert last_ga_logits[sato_id] > 1.0
+    assert last_ga_logits[hon_id] > 1.0
+    assert last_ga_logits[sato_id] > last_ga_logits[ha_id] + 0.5
+    assert last_ga_logits[hon_id] > last_ga_logits[wo_p_id] + 0.5
+    assert last_ga_logits[sato_id] > last_ga_logits[period_id] + 0.5

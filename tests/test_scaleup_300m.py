@@ -68,6 +68,7 @@ def test_proposed_300m_config_and_parameter_count() -> None:
         + model.arg_key_proj.weight.numel()
         + model.arg_predictor.weight.numel()
         + model.pointer_scale.numel()
+        + model.base_arg_gate.numel()
     )
     print(
         f"[300M params] total={total_params:,} | embed={embed_params:,} | "

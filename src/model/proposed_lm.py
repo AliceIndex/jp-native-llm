@@ -9,7 +9,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
-from src.constants import BOS_ID, EOS_ID, FIELD_ID, GA_ID, IGNORE_INDEX, NI_ID, PAD_ID, WO_ID
+from src.constants import BOS_ID, EOS_ID, FIELD_ID, GA_ID, IGNORE_INDEX, NI_ID, PAD_ID, ROLE_CONTENT, UNK_ID, WO_ID
 from src.contracts import ModelInputBatch, ModelOutput
 from src.model.attention import JapanesePartitionedAttention, build_partitioned_masks
 from src.model.layers import CrossSubspaceInteractionGate, RMSNorm, SwiGLUFFN
@@ -198,7 +198,8 @@ class ProposedJapaneseLM(nn.Module):
         self.arg_query_weight = nn.Parameter(torch.empty(3, 2 * self.d_social, self.d_social))
         self.arg_key_proj = nn.Linear(self.d_social, self.d_social, bias=False)
         self.arg_predictor = nn.Linear(self.d_social, vocab_size, bias=False)
-        self.pointer_scale = nn.Parameter(torch.ones(3))
+        self.pointer_scale = nn.Parameter(torch.full((3,), 8.0))
+        self.base_arg_gate = nn.Parameter(torch.full((3,), -1.0))
         self.apply(self._init_weights)
         nn.init.normal_(self.arg_query_weight, mean=0.0, std=0.02)
         for layer in self.layers:
@@ -209,6 +210,7 @@ class ProposedJapaneseLM(nn.Module):
                 self.arg_key_proj.weight,
                 self.arg_predictor.weight,
                 self.pointer_scale,
+                self.base_arg_gate,
             ):
                 param.requires_grad_(False)
 
@@ -315,6 +317,7 @@ class ProposedJapaneseLM(nn.Module):
         h_social = hidden_states[..., self.d_fact : self.d_fact + self.d_social]
         h_field = h_social[b_idx, t_idx]  # (N, d_social)
         ctx_ids = batch.input_ids[b_idx]  # (N, L)
+        ctx_roles = batch.role_ids[b_idx]  # (N, L)
         ctx_clauses = batch.clause_span_ids[b_idx]  # (N, L)
         ctx_h_social = h_social[b_idx]  # (N, L, d_social)
 
@@ -342,7 +345,9 @@ class ProposedJapaneseLM(nn.Module):
             max(self.d_social, 1)
         )  # (N, 3, L)
 
-        valid_key = (
+        # Restrict pointer candidates strictly to preceding content words (exclude particles/punct/special)
+        is_content_key = (ctx_roles & ROLE_CONTENT) != 0
+        not_special = (
             (ctx_ids != PAD_ID)
             & (ctx_ids != BOS_ID)
             & (ctx_ids != EOS_ID)
@@ -350,7 +355,9 @@ class ProposedJapaneseLM(nn.Module):
             & (ctx_ids != WO_ID)
             & (ctx_ids != NI_ID)
             & (ctx_ids != FIELD_ID)
-        )  # (N, L)
+            & (ctx_ids != UNK_ID)
+        )
+        valid_key = is_content_key & not_special  # (N, L)
         ptr_mask = (strict_causal & valid_key).unsqueeze(1).expand(-1, 3, -1)  # (N, 3, L)
         has_valid_key = ptr_mask.any(dim=-1, keepdim=True)  # (N, 3, 1)
 
@@ -362,7 +369,19 @@ class ProposedJapaneseLM(nn.Module):
         )  # (N, 3, L)
 
         key_ids = ctx_ids.unsqueeze(1).expand(-1, 3, -1)  # (N, 3, L)
-        scaled_probs = self.pointer_scale.view(1, 3, 1).to(ptr_probs.dtype) * ptr_probs
-        arg_logits = base_arg_logits.clone()
-        arg_logits.scatter_add_(2, key_ids, scaled_probs.to(arg_logits.dtype))
+        vocab_ptr_probs = torch.zeros(
+            (arg_positions.size(0), 3, self.vocab_size),
+            device=device,
+            dtype=torch.float32,
+        )
+        vocab_ptr_probs.scatter_add_(2, key_ids, ptr_probs)
+
+        eps = 1e-4
+        neg_log_eps = -math.log(eps)
+        norm_log_ptr = (torch.log(vocab_ptr_probs + eps) - math.log(eps)) / neg_log_eps
+        pointer_logits = self.pointer_scale.view(1, 3, 1).float() * norm_log_ptr
+
+        base_alpha = 0.10 * torch.sigmoid(self.base_arg_gate).view(1, 3, 1).float()
+        eff_alpha = torch.where(has_valid_key, base_alpha, torch.ones_like(base_alpha))
+        arg_logits = (pointer_logits + eff_alpha * base_arg_logits.float()).to(logits.dtype)
         return arg_logits, arg_positions

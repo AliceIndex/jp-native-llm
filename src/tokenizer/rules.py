@@ -68,7 +68,9 @@ _COPULA_LEMMAS: Set[str] = {"だ", "です", "である", "であります", "�
 
 _PASSIVE_AUX_LEMMAS: Set[str] = {"れる", "られる"}
 
-_FORMAL_PREDICATE_NOUNS: Set[str] = {"こと", "の", "はず", "つもり", "わけ", "もの"}
+_FORMAL_PREDICATE_NOUNS: Set[str] = {"こと", "の", "はず", "つもり", "わけ", "もの", "予定"}
+
+_ASPECT_AUX_VERBS: Set[str] = {"いる", "おる", "みる", "しまう", "おく", "いく", "くる"}
 
 DONATORY_AUX_VERBS: Set[str] = {
     "あげる",
@@ -113,6 +115,7 @@ DITRANSITIVE_VERBS: Set[str] = {
     "尋ねる",
     "質問する",
     "提出する",
+    "手渡す",
 }
 
 TRANSITIVE_VERBS: Set[str] = {
@@ -198,6 +201,12 @@ TRANSITIVE_VERBS: Set[str] = {
     "実行する",
     "利用する",
     "使用する",
+    "移行する",
+    "停止する",
+    "初期化する",
+    "廃棄する",
+    "淹れる",
+    "拝見する",
 }
 
 NI_INTRANSITIVE_VERBS: Set[str] = {
@@ -447,12 +456,21 @@ def _verb_valence_from_lemma(
                 v1_valence = _verb_valence_from_lemma(morphemes, prev_v, clause_start)
                 return set(v1_valence) | {"GA", "NI"}
 
-    # Check compound Sahen noun + する (e.g. 報告 + する, 確認 + する)
+    # Check compound V1 + て/で + aspectual auxiliary (e.g. 説明している, 淹れてみた)
+    pos1 = m.part_of_speech()[1] if len(m.part_of_speech()) > 1 else ""
+    if lemma in _ASPECT_AUX_VERBS and pos1 == "非自立可能":
+        prev_p = _prev_non_ws_idx(morphemes, verb_idx, clause_start)
+        if prev_p is not None and morphemes[prev_p].surface() in {"て", "で"}:
+            prev_v = _prev_non_ws_idx(morphemes, prev_p, clause_start)
+            if prev_v is not None and morphemes[prev_v].part_of_speech()[0] == "動詞":
+                return _verb_valence_from_lemma(morphemes, prev_v, clause_start)
+
+    # Check compound Sahen noun + する (e.g. 報告 + する, 確認 + する, 初期化 + する)
     if lemma == "する":
         prev_n = _prev_non_ws_idx(morphemes, verb_idx, clause_start)
         if prev_n is not None:
             pos = morphemes[prev_n].part_of_speech()
-            if len(pos) > 1 and pos[0] == "名詞" and "サ変可能" in pos:
+            if len(pos) > 0 and pos[0] == "名詞" and ("サ変可能" in pos or pos1 == "非自立可能"):
                 compound = morphemes[prev_n].dictionary_form() + "する"
                 if compound in DITRANSITIVE_VERBS:
                     return {"GA", "WO", "NI"}
@@ -577,18 +595,21 @@ def analyze_clause_missing_slots(
         pos0 = pos[0] if len(pos) > 0 else ""
         pos1 = pos[1] if len(pos) > 1 else ""
 
-        # Reset argument tracking when crossing an adnominal predicate into the outer clause
-        if pos0 in {"動詞", "形容詞", "形状詞"} and idx < main_pred_idx:
+        # Reset inner case particles when crossing a verbal adnominal modifier (e.g. 私が昨日買った本は)
+        # Keep outer topic (~は) intact, and do not clear arguments across simple adjective modifiers.
+        if pos0 == "動詞" and idx < main_pred_idx:
             if is_adnominal_predicate(morphemes, idx, clause_end):
                 explicit_cases.clear()
-                has_topic = False
-                topic_agentive = False
-                topic_temporal = False
                 idx += 1
                 continue
 
         if pos0 == "助詞":
             if pos1 == "格助詞" and surf in CASE_PARTICLE_TO_ROLE:
+                if surf == "に":
+                    head_idx = _prev_non_ws_idx(morphemes, idx, clause_start)
+                    if head_idx is not None and _is_temporal_or_adverbial_noun(morphemes[head_idx]):
+                        idx += 1
+                        continue
                 explicit_cases.add(CASE_PARTICLE_TO_ROLE[surf])
             elif surf == TOPIC_PARTICLE and pos1 == "係助詞":
                 has_topic = True

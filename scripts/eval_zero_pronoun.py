@@ -3,13 +3,13 @@
 import argparse
 import json
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import torch
 import torch.nn.functional as F
 from transformers import AutoTokenizer
 
-from src.constants import BOS_ID, EOS_ID, FIELD_ID, GA_ID, NI_ID, PAD_ID, UNK_ID, WO_ID
+from src.constants import BOS_ID, EOS_ID, FIELD_ID, GA_ID, NI_ID, PAD_ID, ROLE_CONTENT, UNK_ID, WO_ID
 from src.model.baseline_lm import BaselineLlamaLM
 from src.model.proposed_lm import ProposedJapaneseLM
 from src.tokenizer.ime_tokenizer import ProposedIMETokenizer
@@ -144,6 +144,21 @@ def _candidate_token_ids_proposed(
     return ids if ids else [UNK_ID]
 
 
+def _resolve_gold_token_id_in_context(
+    gold_str: str,
+    tokenizer: ProposedIMETokenizer,
+    context_ids: Set[int],
+) -> int:
+    """Resolve gold token ID, preferring its head content sub-token present in context_ids."""
+    cand_ids = _candidate_token_ids_proposed(gold_str, tokenizer)
+    if cand_ids[0] != UNK_ID and cand_ids[0] in context_ids:
+        return cand_ids[0]
+    for tid in cand_ids:
+        if tid != UNK_ID and tid in context_ids:
+            return tid
+    return cand_ids[0]
+
+
 def _candidate_token_ids_hf(
     cand: str,
     hf_tok: Any,
@@ -265,6 +280,8 @@ def _empty_metric_accumulators() -> Dict[str, Any]:
         "multi_frame_total": 0,
         "honorific_hits": 0,
         "honorific_total": 0,
+        "ctx_constrained_hits": 0,
+        "ctx_constrained_total": 0,
     }
 
 
@@ -285,6 +302,9 @@ def _finalize_arg_metrics(acc: Dict[str, Any]) -> Dict[str, float]:
         "ni_top3_acc": _safe_div(acc["role_top3_hits"]["NI"], acc["role_counts"]["NI"]),
         "overall_arg_top1_acc": _safe_div(total_top1, total_roles),
         "overall_arg_top3_acc": _safe_div(total_top3, total_roles),
+        "context_constrained_top1_acc": _safe_div(
+            acc["ctx_constrained_hits"], acc["ctx_constrained_total"]
+        ),
         "exact_clause_frame_acc": _safe_div(acc["multi_frame_hits"], acc["multi_frame_total"]),
         "honorific_perspective_acc": _safe_div(acc["honorific_hits"], acc["honorific_total"]),
     }
@@ -313,6 +333,19 @@ def eval_proposed_v2(
         masked_logits = _mask_special_vocab_logits(field_arg_logits)
         k_top = min(3, masked_logits.size(-1))
 
+        roles_row = batch.role_ids[0]
+        ctx_content_ids = {
+            int(tid)
+            for tid, r in zip(ids[:target_pos].tolist(), roles_row[:target_pos].tolist())
+            if (r & ROLE_CONTENT) != 0 and int(tid) not in _SPECIAL_MASK_IDS
+        }
+        ctx_id_list = sorted(ctx_content_ids)
+        ctx_id_tensor = (
+            torch.tensor(ctx_id_list, device=masked_logits.device, dtype=torch.long)
+            if ctx_id_list
+            else None
+        )
+
         expected = task.get("expected_args", {})
         category = task.get("category", "")
         clause_all_correct = True
@@ -328,11 +361,20 @@ def eval_proposed_v2(
             if gold_str is None:
                 continue
             has_active_role = True
-            gold_tid = _candidate_token_ids_proposed(gold_str, tokenizer)[0]
+            gold_tid = _resolve_gold_token_id_in_context(gold_str, tokenizer, ctx_content_ids)
             top_indices = torch.topk(masked_logits[role_idx], k=k_top).indices.tolist()
 
             top1_hit = (gold_tid != UNK_ID) and (len(top_indices) > 0) and (gold_tid == top_indices[0])
             top3_hit = (gold_tid != UNK_ID) and (gold_tid in top_indices)
+
+            ctx_pred_tok = ""
+            if ctx_id_tensor is not None and gold_tid != UNK_ID and gold_tid in ctx_content_ids:
+                best_ctx_idx = int(torch.argmax(masked_logits[role_idx, ctx_id_tensor]).item())
+                best_ctx_tid = ctx_id_list[best_ctx_idx]
+                acc["ctx_constrained_total"] += 1
+                if best_ctx_tid == gold_tid:
+                    acc["ctx_constrained_hits"] += 1
+                ctx_pred_tok = tokenizer.id_to_token.get(best_ctx_tid, "<UNK>")
 
             acc["role_counts"][role_name] += 1
             if top1_hit:
@@ -350,7 +392,10 @@ def eval_proposed_v2(
             if verbose:
                 top_toks = [tokenizer.id_to_token.get(int(tid), "<UNK>") for tid in top_indices]
                 mark = "OK" if top1_hit else ("TOP3" if top3_hit else "MISS")
-                print(f"  <{role_name}> gold={gold_str!r}(id={gold_tid}) pred_top3={top_toks} [{mark}]")
+                ctx_info = f" ctx_top1={ctx_pred_tok!r}" if ctx_pred_tok else ""
+                print(
+                    f"  <{role_name}> gold={gold_str!r}(id={gold_tid}) pred_top3={top_toks}{ctx_info} [{mark}]"
+                )
 
         if category == "multi_arg_omission" and has_active_role:
             acc["multi_frame_total"] += 1
@@ -421,6 +466,14 @@ def eval_baseline_v2(
         k_top = min(3, vocab_size)
         top_indices = torch.topk(last_logits, k=k_top).indices.tolist()
 
+        ctx_ids = {int(tid) for tid in input_ids[0].tolist() if int(tid) not in special_hf_ids}
+        ctx_id_list = sorted(ctx_ids)
+        ctx_id_tensor = (
+            torch.tensor(ctx_id_list, device=last_logits.device, dtype=torch.long)
+            if ctx_id_list
+            else None
+        )
+
         expected = task.get("expected_args", {})
         category = task.get("category", "")
         clause_all_correct = True
@@ -431,11 +484,21 @@ def eval_baseline_v2(
             if gold_str is None:
                 continue
             has_active_role = True
-            gold_tid = _candidate_token_ids_hf(gold_str, hf_tok)[0]
+            cand_ids = _candidate_token_ids_hf(gold_str, hf_tok)
+            gold_tid = next(
+                (tid for tid in cand_ids if tid in ctx_ids and (unk_hf_id is None or tid != unk_hf_id)),
+                cand_ids[0],
+            )
             is_known = unk_hf_id is None or gold_tid != unk_hf_id
 
             top1_hit = is_known and (len(top_indices) > 0) and (gold_tid == top_indices[0])
             top3_hit = is_known and (gold_tid in top_indices)
+
+            if ctx_id_tensor is not None and is_known and gold_tid in ctx_ids:
+                best_ctx_idx = int(torch.argmax(last_logits[ctx_id_tensor]).item())
+                acc["ctx_constrained_total"] += 1
+                if ctx_id_list[best_ctx_idx] == gold_tid:
+                    acc["ctx_constrained_hits"] += 1
 
             acc["role_counts"][role_name] += 1
             if top1_hit:
@@ -665,6 +728,7 @@ def print_comparison_table_v2(
         "wo_top1_acc",
         "ni_top1_acc",
         "overall_arg_top1_acc",
+        "context_constrained_top1_acc",
         "exact_clause_frame_acc",
         "honorific_perspective_acc",
         "preserved_space_sim",

@@ -262,92 +262,132 @@ class ProposedIMETokenizer:
         morphemes: List[Any],
         clause_spans: List[Tuple[int, int]],
         arg_drop_prob: float,
+        coref_drop_prob: float = 0.70,
+        non_coref_drop_prob: float = 0.05,
     ) -> Tuple[Dict[int, Tuple[int, str, int]], Dict[int, Set[str]]]:
-        """Select explicit noun + case/topic particle spans to drop into <GA>/<WO>/<NI> slots."""
+        """Select explicit noun + case/topic particle spans to drop, prioritizing coreferent nouns."""
         drops: Dict[int, Tuple[int, str, int]] = {}
         clause_dropped_roles: Dict[int, Set[str]] = {}
         if arg_drop_prob <= 0.0:
             return drops, clause_dropped_roles
 
+        prior_content_tids: Set[int] = set()
+
         for c_idx, (c_start, c_end) in enumerate(clause_spans):
             main_pred_idx, _ = infer_predicate_valence(morphemes, c_start, c_end)
-            if main_pred_idx is None:
-                continue
+            clause_dropped_morphemes: Set[int] = set()
 
-            # Start scanning after the last adnominal predicate so relative clauses stay intact
-            scan_start = c_start
-            for k in range(c_start, main_pred_idx):
-                ksurf = morphemes[k].surface()
-                if not ksurf or ksurf.strip() == "":
-                    continue
-                kpos0 = morphemes[k].part_of_speech()[0] if morphemes[k].part_of_speech() else ""
-                if kpos0 in {"動詞", "形容詞", "形状詞"} and is_adnominal_predicate(
-                    morphemes, k, c_end
-                ):
-                    scan_start = k + 1
-                    while scan_start < main_pred_idx and (
-                        (morphemes[scan_start].part_of_speech()[0] == "助動詞")
-                        or morphemes[scan_start].surface().strip() == ""
+            if main_pred_idx is not None:
+                # Start scanning after the last adnominal predicate so relative clauses stay intact
+                scan_start = c_start
+                for k in range(c_start, main_pred_idx):
+                    ksurf = morphemes[k].surface()
+                    if not ksurf or ksurf.strip() == "":
+                        continue
+                    kpos0 = morphemes[k].part_of_speech()[0] if morphemes[k].part_of_speech() else ""
+                    if kpos0 in {"動詞", "形容詞", "形状詞"} and is_adnominal_predicate(
+                        morphemes, k, c_end
                     ):
-                        scan_start += 1
-
-            used_roles: Set[str] = set()
-            i = scan_start
-            while i < c_end:
-                m = morphemes[i]
-                surface = m.surface()
-                if not surface or surface.strip() == "":
-                    i += 1
-                    continue
-                pos0 = m.part_of_speech()[0] if m.part_of_speech() else ""
-                role, _ = classify_morpheme(m)
-                if pos0 in {"名詞", "代名詞"} and (role & ROLE_CONTENT):
-                    start_i = i
-                    j = i + 1
-                    while j < c_end:
-                        mj = morphemes[j]
-                        sj = mj.surface()
-                        if not sj or sj.strip() == "":
-                            j += 1
-                            continue
-                        p0j = mj.part_of_speech()[0] if mj.part_of_speech() else ""
-                        rj, _ = classify_morpheme(mj)
-                        if p0j in {"名詞", "代名詞"} and (rj & ROLE_CONTENT):
-                            j += 1
-                            continue
-                        break
-                    if j < c_end:
-                        mp = morphemes[j]
-                        sp = mp.surface()
-                        p0p = mp.part_of_speech()[0] if mp.part_of_speech() else ""
-                        p1p = mp.part_of_speech()[1] if len(mp.part_of_speech()) > 1 else ""
-                        drop_role: Optional[str] = None
-                        if p0p == "助詞" and p1p == "格助詞" and sp in {"が", "を", "に"}:
-                            drop_role = {"が": "GA", "を": "WO", "に": "NI"}[sp]
-                        elif (
-                            p0p == "助詞"
-                            and p1p == "係助詞"
-                            and sp == "は"
-                            and is_agentive_topic_head(morphemes[j - 1])
+                        scan_start = k + 1
+                        while scan_start < main_pred_idx and (
+                            (morphemes[scan_start].part_of_speech()[0] == "助動詞")
+                            or morphemes[scan_start].surface().strip() == ""
                         ):
-                            drop_role = "GA"
+                            scan_start += 1
 
-                        if drop_role is not None and drop_role not in used_roles:
-                            if random.random() < arg_drop_prob:
-                                head_surface = morphemes[start_i].surface()
-                                sub_toks = self._resolve_sub_tokens(head_surface)
-                                target_tid = self._get_or_add_token_id(sub_toks[0])
-                                if target_tid != UNK_ID:
+                used_roles: Set[str] = set()
+                i = scan_start
+                while i < c_end:
+                    m = morphemes[i]
+                    surface = m.surface()
+                    if not surface or surface.strip() == "":
+                        i += 1
+                        continue
+                    pos0 = m.part_of_speech()[0] if m.part_of_speech() else ""
+                    role, _ = classify_morpheme(m)
+                    if pos0 in {"名詞", "代名詞"} and (role & ROLE_CONTENT):
+                        start_i = i
+                        j = i + 1
+                        while j < c_end:
+                            mj = morphemes[j]
+                            sj = mj.surface()
+                            if not sj or sj.strip() == "":
+                                j += 1
+                                continue
+                            p0j = mj.part_of_speech()[0] if mj.part_of_speech() else ""
+                            rj, _ = classify_morpheme(mj)
+                            if p0j in {"名詞", "代名詞"} and (rj & ROLE_CONTENT):
+                                j += 1
+                                continue
+                            break
+                        if j < c_end:
+                            mp = morphemes[j]
+                            sp = mp.surface()
+                            p0p = mp.part_of_speech()[0] if mp.part_of_speech() else ""
+                            p1p = mp.part_of_speech()[1] if len(mp.part_of_speech()) > 1 else ""
+                            drop_role: Optional[str] = None
+                            if p0p == "助詞" and p1p == "格助詞" and sp in {"が", "を", "に"}:
+                                drop_role = {"が": "GA", "を": "WO", "に": "NI"}[sp]
+                            elif (
+                                p0p == "助詞"
+                                and p1p == "係助詞"
+                                and sp == "は"
+                                and is_agentive_topic_head(morphemes[j - 1])
+                            ):
+                                drop_role = "GA"
+
+                            if drop_role is not None and drop_role not in used_roles:
+                                span_tids: List[int] = []
+                                for m_k in range(start_i, j):
+                                    surf_k = morphemes[m_k].surface()
+                                    if not surf_k or surf_k.strip() == "":
+                                        continue
+                                    for sub_tok in self._resolve_sub_tokens(surf_k):
+                                        span_tids.append(self._get_or_add_token_id(sub_tok))
+
+                                valid_span_tids = [tid for tid in span_tids if tid != UNK_ID]
+                                coref_hits = [
+                                    tid for tid in valid_span_tids if tid in prior_content_tids
+                                ]
+                                is_coref = len(coref_hits) > 0
+                                target_tid = (
+                                    coref_hits[0]
+                                    if is_coref
+                                    else (valid_span_tids[0] if valid_span_tids else UNK_ID)
+                                )
+
+                                if arg_drop_prob >= 1.0:
+                                    eff_prob = 1.0
+                                else:
+                                    eff_prob = coref_drop_prob if is_coref else non_coref_drop_prob
+
+                                if target_tid != UNK_ID and random.random() < eff_prob:
                                     drops[start_i] = (j, drop_role, target_tid)
                                     used_roles.add(drop_role)
-                            i = j + 1
-                            continue
-                    i = j
-                else:
-                    i += 1
+                                    clause_dropped_morphemes.update(range(start_i, j + 1))
+                                i = j + 1
+                                continue
+                        i = j
+                    else:
+                        i += 1
 
-            if used_roles:
-                clause_dropped_roles[c_idx] = used_roles
+                if used_roles:
+                    clause_dropped_roles[c_idx] = used_roles
+
+            # Register non-dropped content tokens from this clause as copyable context for later clauses
+            for m_k in range(c_start, c_end):
+                if m_k in clause_dropped_morphemes:
+                    continue
+                mk = morphemes[m_k]
+                sk = mk.surface()
+                if not sk or sk.strip() == "":
+                    continue
+                rk, _ = classify_morpheme(mk)
+                if rk & ROLE_CONTENT:
+                    for sub_tok in self._resolve_sub_tokens(sk):
+                        tid = self._get_or_add_token_id(sub_tok)
+                        if tid != UNK_ID:
+                            prior_content_tids.add(tid)
 
         return drops, clause_dropped_roles
 
@@ -358,6 +398,8 @@ class ProposedIMETokenizer:
         is_training: bool = False,
         subject_drop_prob: float = 0.5,
         arg_drop_prob: Optional[float] = None,
+        coref_drop_prob: float = 0.70,
+        non_coref_drop_prob: float = 0.05,
     ) -> Dict[str, Any]:
         """Encode a single text into aligned id, role, phrase, clause, token, and arg_target lists."""
         if max_len < 3:
@@ -379,7 +421,13 @@ class ProposedIMETokenizer:
         morphemes = list(self._tokenizer.tokenize(text, self._sudachi_mode))
         clause_spans = self._split_clause_spans(morphemes)
         dropped_spans, clause_dropped_roles = (
-            self._plan_arg_drops(morphemes, clause_spans, eff_drop_prob)
+            self._plan_arg_drops(
+                morphemes,
+                clause_spans,
+                eff_drop_prob,
+                coref_drop_prob=coref_drop_prob,
+                non_coref_drop_prob=non_coref_drop_prob,
+            )
             if is_training
             else ({}, {})
         )
@@ -518,6 +566,8 @@ class ProposedIMETokenizer:
         is_training: bool = False,
         subject_drop_prob: float = 0.5,
         arg_drop_prob: Optional[float] = None,
+        coref_drop_prob: float = 0.70,
+        non_coref_drop_prob: float = 0.05,
     ) -> ModelInputBatch:
         """Encode and pad a batch of texts into a validated ModelInputBatch."""
         if not texts:
@@ -530,6 +580,8 @@ class ProposedIMETokenizer:
                 is_training=is_training,
                 subject_drop_prob=subject_drop_prob,
                 arg_drop_prob=arg_drop_prob,
+                coref_drop_prob=coref_drop_prob,
+                non_coref_drop_prob=non_coref_drop_prob,
             )
             for t in texts
         ]

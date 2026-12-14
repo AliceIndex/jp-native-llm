@@ -9,7 +9,10 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from sudachipy import Dictionary, SplitMode
 
-from train_compare import load_config, set_seed
+try:
+    from scripts.train_compare import load_config, set_seed
+except ImportError:  # Allow direct execution: python scripts/build_vocab.py
+    from train_compare import load_config, set_seed
 from src.constants import RESERVED_OFFSET, SPECIAL_TOKEN_STRINGS, UNK_ID
 from src.data.stream_loader import build_interleaved_stream
 from src.tokenizer.ime_tokenizer import ProposedIMETokenizer

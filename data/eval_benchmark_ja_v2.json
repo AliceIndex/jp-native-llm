@@ -42,7 +42,7 @@
 			"id": "topic_vs_ga_01",
 			"category": "single_arg_omission",
 			"context": "あの古いサーバーは来月廃棄する予定だ。",
-			"target_clause": "インフラ担当がすでにデータを移行した。",
+			"target_clause": "インフラ担当がすでに初期化した。",
 			"expected_args": {
 				"GA": null,
 				"WO": "サーバー",

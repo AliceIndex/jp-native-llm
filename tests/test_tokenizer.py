@@ -118,6 +118,24 @@ def test_case_slot_insertion_representative_sentences() -> None:
     s9 = tok.encode_single("今日はもう渡したよ。")
     assert s9["tokens"][1:4] == ["<GA>", "<WO>", "<NI>"]
 
+    # 10. Temporal "週末に" does not satisfy NI; formal noun "つもりだ" keeps 行く as main predicate
+    s10 = tok.encode_single("週末に友達と行くつもりだ。")
+    assert s10["tokens"][1:3] == ["<GA>", "<NI>"]
+
+    # 11. Full ditransitive clause with aspectual "〜ている" and adjective modifier -> no over-insertion
+    s11 = tok.encode_single("鈴木が後輩の山田に新しいツールの使い方を説明している。")
+    assert not any(tid in s11["ids"] for tid in (GA_ID, WO_ID, NI_ID)), s11["tokens"]
+
+    # 12. V1 + て + みる inherits transitive WO valence -> <GA>, <WO> inserted
+    s12 = tok.encode_single("今朝さっそく淹れてみた。")
+    assert s12["tokens"][1:3] == ["<GA>", "<WO>"]
+
+    # 13. Transitive "初期化する" without explicit を gets <WO>; explicit データを移行した gets none
+    s13a = tok.encode_single("インフラ担当がすでに初期化した。")
+    assert WO_ID in s13a["ids"] and GA_ID not in s13a["ids"]
+    s13b = tok.encode_single("インフラ担当がすでにデータを移行した。")
+    assert not any(tid in s13b["ids"] for tid in (GA_ID, WO_ID, NI_ID)), s13b["tokens"]
+
 
 def test_clause_and_field_boundaries() -> None:
     tok = ProposedIMETokenizer()
@@ -247,12 +265,63 @@ def test_multi_arg_drop_self_supervision() -> None:
     d_field = d_ids.index(FIELD_ID)
     assert ditrans_enc["arg_targets"][d_field] == [IGNORE_INDEX, hon_id, kare_id]
 
-    # Stochastic drop (default 0.5) produces both dropped and kept samples
+    # Stochastic drop with explicit coreference context produces both dropped and kept samples
+    coref_text = "田中は本を買った。田中は昨日、図書館へ行った。"
     dropped_count = 0
     for _ in range(30):
-        enc = tok.encode_single(text, max_len=64, is_training=True, arg_drop_prob=0.5)
+        enc = tok.encode_single(
+            coref_text,
+            max_len=64,
+            is_training=True,
+            arg_drop_prob=0.5,
+            coref_drop_prob=0.70,
+            non_coref_drop_prob=0.0,
+        )
         if GA_ID in enc["ids"]:
             dropped_count += 1
-            pos = enc["ids"].index(FIELD_ID)
-            assert enc["arg_targets"][pos][0] == tanaka_id
+            field_indices = [i for i, tid in enumerate(enc["ids"]) if tid == FIELD_ID]
+            assert enc["arg_targets"][field_indices[1]][0] == tanaka_id
     assert 0 < dropped_count < 30
+
+
+def test_coreference_prioritized_drop_and_compound_target() -> None:
+    import random
+
+    random.seed(123)
+    tok = ProposedIMETokenizer(max_vocab_size=48000, split_mode="B", freeze_vocab=False)
+    tok.encode_single("企画書を作成した。部長は企画書を確認した。")
+    tok.freeze_vocab = True
+
+    # First-mention only: suppressed at non_coref_drop_prob=0.05
+    first_mention_drops = 0
+    for _ in range(100):
+        enc = tok.encode_single(
+            "田中はリンゴを食べた。",
+            max_len=64,
+            is_training=True,
+            arg_drop_prob=0.5,
+            coref_drop_prob=0.70,
+            non_coref_drop_prob=0.05,
+        )
+        if any(t[0] != IGNORE_INDEX or t[1] != IGNORE_INDEX for t in enc["arg_targets"]):
+            first_mention_drops += 1
+    assert first_mention_drops <= 15
+
+    # Coreferent second clause: dropped frequently at coref_drop_prob=0.70 with copyable target
+    coref_doc = "机の上に企画書がある。部長は企画書を確認した。"
+    coref_wo_drops = 0
+    kikakusho_id = tok.token_to_id["企画書"]
+    for _ in range(60):
+        enc = tok.encode_single(
+            coref_doc,
+            max_len=64,
+            is_training=True,
+            arg_drop_prob=0.5,
+            coref_drop_prob=0.70,
+            non_coref_drop_prob=0.0,
+        )
+        field_indices = [i for i, tid in enumerate(enc["ids"]) if tid == FIELD_ID]
+        if len(field_indices) == 2 and enc["arg_targets"][field_indices[1]][1] != IGNORE_INDEX:
+            coref_wo_drops += 1
+            assert enc["arg_targets"][field_indices[1]][1] == kikakusho_id
+    assert 20 <= coref_wo_drops <= 58
