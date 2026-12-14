@@ -38,7 +38,7 @@ from src.data.pretokenized_cache import (
     evaluate_cached_val,
 )
 from src.loss.composite_loss import JapaneseCompositeLoss
-from src.model.proposed_lm import ProposedJapaneseLM
+from src.model.proposed_lm import ProposedJapaneseLM, extract_first_person_token_ids
 from src.tokenizer.ime_tokenizer import ProposedIMETokenizer
 
 
@@ -379,6 +379,7 @@ def run_ablation_mode(
             use_pointer_copy=cond.use_pointer_copy,
             rope_mode=model_cfg.get("rope_mode") if cond.use_asymmetric_rope else "symmetric",
             gradient_checkpointing=gradient_checkpointing,
+            first_person_token_ids=extract_first_person_token_ids(tokenizer.token_to_id),
         ).to(device)
         criterion = JapaneseCompositeLoss(
             vocab_size=vocab_size,
@@ -553,6 +554,7 @@ def run_scaleup_mode(
             use_pointer_copy=cond.use_pointer_copy,
             rope_mode=rope_mode,
             gradient_checkpointing=gradient_checkpointing,
+            first_person_token_ids=extract_first_person_token_ids(tokenizer.token_to_id),
         ).to(device)
         criterion = JapaneseCompositeLoss(
             vocab_size=vocab_size,

@@ -8,7 +8,7 @@ from scripts.train_compare import compute_bpc
 from src.constants import IGNORE_INDEX, PAD_ID
 from src.loss.composite_loss import JapaneseCompositeLoss
 from src.model.baseline_lm import BaselineLlamaLM
-from src.model.proposed_lm import ProposedJapaneseLM
+from src.model.proposed_lm import ProposedJapaneseLM, extract_first_person_token_ids
 from src.tokenizer.ime_tokenizer import ProposedIMETokenizer
 
 
@@ -153,3 +153,57 @@ def test_pointer_dominant_content_filtering() -> None:
     assert last_ga_logits[sato_id] > last_ga_logits[ha_id] + 0.5
     assert last_ga_logits[hon_id] > last_ga_logits[wo_p_id] + 0.5
     assert last_ga_logits[sato_id] > last_ga_logits[period_id] + 0.5
+
+
+def test_first_person_ga_fallback_gate() -> None:
+    torch.manual_seed(11)
+    tokenizer = ProposedIMETokenizer(max_vocab_size=1024, split_mode="B", freeze_vocab=False)
+    text = "注文していた参考書が届いた。さっきあげたよ。"
+    batch = tokenizer.batch_encode(
+        [text], max_len=64, device="cpu", is_training=True, arg_drop_prob=1.0
+    )
+    tokenizer.encode_single("私わたし僕俺")
+    fp_ids = extract_first_person_token_ids(tokenizer.token_to_id)
+    watashi_id = tokenizer.token_to_id["私"]
+    assert fp_ids[0] == watashi_id
+
+    model_no_fp = ProposedJapaneseLM(
+        vocab_size=1024, hidden_size=128, num_layers=2, num_heads=4, ffn_size=256
+    )
+    model_fp = ProposedJapaneseLM(
+        vocab_size=1024, hidden_size=128, num_layers=2, num_heads=4, ffn_size=256
+    )
+    model_fp.load_state_dict(model_no_fp.state_dict())
+    model_fp.set_first_person_token_ids(fp_ids)
+
+    model_no_fp.eval()
+    model_fp.eval()
+    with torch.no_grad():
+        out_no = model_no_fp(batch)
+        out_fp = model_fp(batch)
+
+    assert out_no.arg_logits is not None and out_fp.arg_logits is not None
+    # <GA> channel increases strictly for first-person IDs while <WO> and <NI> are unchanged
+    assert out_fp.arg_logits[-1, 0, watashi_id] > out_no.arg_logits[-1, 0, watashi_id] + 0.1
+    assert torch.allclose(out_fp.arg_logits[:, 1:, :], out_no.arg_logits[:, 1:, :])
+
+    # Explicit third-person context pointer still dominates at initialization
+    sato_batch = tokenizer.batch_encode(
+        ["佐藤は本を探していた。ようやく見つけた。"], max_len=64, device="cpu", is_training=False
+    )
+    sato_id = tokenizer.token_to_id["佐藤"]
+    with torch.no_grad():
+        out_sato = model_fp(sato_batch)
+    assert out_sato.arg_logits is not None
+    assert out_sato.arg_logits[-1, 0, sato_id] > out_sato.arg_logits[-1, 0, watashi_id]
+
+    # Backward pass updates first-person gate and scale cleanly
+    model_fp.train()
+    out_train = model_fp(batch)
+    assert out_train.arg_logits is not None
+    loss = out_train.arg_logits[:, 0, watashi_id].sum()
+    loss.backward()
+    assert model_fp.first_person_gate.weight.grad is not None
+    assert model_fp.first_person_gate.bias.grad is not None
+    assert model_fp.first_person_scale.grad is not None
+    assert not torch.isnan(model_fp.first_person_gate.weight.grad).any()

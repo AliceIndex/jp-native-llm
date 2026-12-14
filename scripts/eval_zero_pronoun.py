@@ -11,8 +11,9 @@ from transformers import AutoTokenizer
 
 from src.constants import BOS_ID, EOS_ID, FIELD_ID, GA_ID, NI_ID, PAD_ID, ROLE_CONTENT, UNK_ID, WO_ID
 from src.model.baseline_lm import BaselineLlamaLM
-from src.model.proposed_lm import ProposedJapaneseLM
+from src.model.proposed_lm import ProposedJapaneseLM, extract_first_person_token_ids
 from src.tokenizer.ime_tokenizer import ProposedIMETokenizer
+from src.tokenizer.rules import classify_morpheme
 
 _ROLE_ORDER: Tuple[str, ...] = ("GA", "WO", "NI")
 _SPECIAL_MASK_IDS: Tuple[int, ...] = (
@@ -144,19 +145,38 @@ def _candidate_token_ids_proposed(
     return ids if ids else [UNK_ID]
 
 
-def _resolve_gold_token_id_in_context(
+def _resolve_valid_gold_ids_proposed(
     gold_str: str,
     tokenizer: ProposedIMETokenizer,
     context_ids: Set[int],
-) -> int:
-    """Resolve gold token ID, preferring its head content sub-token present in context_ids."""
-    cand_ids = _candidate_token_ids_proposed(gold_str, tokenizer)
-    if cand_ids[0] != UNK_ID and cand_ids[0] in context_ids:
-        return cand_ids[0]
-    for tid in cand_ids:
-        if tid != UNK_ID and tid in context_ids:
-            return tid
-    return cand_ids[0]
+) -> List[int]:
+    """Resolve valid gold token IDs (supporting compound subword splits) intersected with context_ids."""
+    raw_ids: List[int] = []
+    seen: Set[int] = set()
+
+    def _add_tid(tid: int) -> None:
+        if tid != UNK_ID and tid not in _IGNORED_CANDIDATE_IDS and tid not in seen:
+            seen.add(tid)
+            raw_ids.append(tid)
+
+    if gold_str in tokenizer.token_to_id:
+        _add_tid(int(tokenizer.token_to_id[gold_str]))
+
+    for m in tokenizer._tokenizer.tokenize(gold_str, tokenizer._sudachi_mode):
+        role, _ = classify_morpheme(m)
+        if role & ROLE_CONTENT:
+            surf = m.surface()
+            if surf in tokenizer.token_to_id:
+                _add_tid(int(tokenizer.token_to_id[surf]))
+            for sub_tok in tokenizer._resolve_sub_tokens(surf):
+                _add_tid(int(tokenizer.token_to_id.get(sub_tok, UNK_ID)))
+
+    if not raw_ids:
+        for tid in _candidate_token_ids_proposed(gold_str, tokenizer):
+            _add_tid(int(tid))
+
+    in_ctx = [tid for tid in raw_ids if tid in context_ids]
+    return in_ctx if in_ctx else raw_ids
 
 
 def _candidate_token_ids_hf(
@@ -361,18 +381,19 @@ def eval_proposed_v2(
             if gold_str is None:
                 continue
             has_active_role = True
-            gold_tid = _resolve_gold_token_id_in_context(gold_str, tokenizer, ctx_content_ids)
+            valid_gold_ids = _resolve_valid_gold_ids_proposed(gold_str, tokenizer, ctx_content_ids)
+            valid_gold_set = set(valid_gold_ids)
             top_indices = torch.topk(masked_logits[role_idx], k=k_top).indices.tolist()
 
-            top1_hit = (gold_tid != UNK_ID) and (len(top_indices) > 0) and (gold_tid == top_indices[0])
-            top3_hit = (gold_tid != UNK_ID) and (gold_tid in top_indices)
+            top1_hit = bool(valid_gold_set) and (len(top_indices) > 0) and (top_indices[0] in valid_gold_set)
+            top3_hit = bool(valid_gold_set) and any(tid in valid_gold_set for tid in top_indices)
 
             ctx_pred_tok = ""
-            if ctx_id_tensor is not None and gold_tid != UNK_ID and gold_tid in ctx_content_ids:
+            if ctx_id_tensor is not None and any(tid in ctx_content_ids for tid in valid_gold_set):
                 best_ctx_idx = int(torch.argmax(masked_logits[role_idx, ctx_id_tensor]).item())
                 best_ctx_tid = ctx_id_list[best_ctx_idx]
                 acc["ctx_constrained_total"] += 1
-                if best_ctx_tid == gold_tid:
+                if best_ctx_tid in valid_gold_set:
                     acc["ctx_constrained_hits"] += 1
                 ctx_pred_tok = tokenizer.id_to_token.get(best_ctx_tid, "<UNK>")
 
@@ -394,7 +415,7 @@ def eval_proposed_v2(
                 mark = "OK" if top1_hit else ("TOP3" if top3_hit else "MISS")
                 ctx_info = f" ctx_top1={ctx_pred_tok!r}" if ctx_pred_tok else ""
                 print(
-                    f"  <{role_name}> gold={gold_str!r}(id={gold_tid}) pred_top3={top_toks}{ctx_info} [{mark}]"
+                    f"  <{role_name}> gold={gold_str!r}(valid_ids={valid_gold_ids}) pred_top3={top_toks}{ctx_info} [{mark}]"
                 )
 
         if category == "multi_arg_omission" and has_active_role:
@@ -484,20 +505,21 @@ def eval_baseline_v2(
             if gold_str is None:
                 continue
             has_active_role = True
-            cand_ids = _candidate_token_ids_hf(gold_str, hf_tok)
-            gold_tid = next(
-                (tid for tid in cand_ids if tid in ctx_ids and (unk_hf_id is None or tid != unk_hf_id)),
-                cand_ids[0],
-            )
-            is_known = unk_hf_id is None or gold_tid != unk_hf_id
+            cand_ids = [
+                tid
+                for tid in _candidate_token_ids_hf(gold_str, hf_tok)
+                if unk_hf_id is None or tid != unk_hf_id
+            ]
+            in_ctx = [tid for tid in cand_ids if tid in ctx_ids]
+            valid_gold_set = set(in_ctx if in_ctx else cand_ids)
 
-            top1_hit = is_known and (len(top_indices) > 0) and (gold_tid == top_indices[0])
-            top3_hit = is_known and (gold_tid in top_indices)
+            top1_hit = bool(valid_gold_set) and (len(top_indices) > 0) and (top_indices[0] in valid_gold_set)
+            top3_hit = bool(valid_gold_set) and any(tid in valid_gold_set for tid in top_indices)
 
-            if ctx_id_tensor is not None and is_known and gold_tid in ctx_ids:
+            if ctx_id_tensor is not None and any(tid in ctx_ids for tid in valid_gold_set):
                 best_ctx_idx = int(torch.argmax(last_logits[ctx_id_tensor]).item())
                 acc["ctx_constrained_total"] += 1
-                if ctx_id_list[best_ctx_idx] == gold_tid:
+                if ctx_id_list[best_ctx_idx] in valid_gold_set:
                     acc["ctx_constrained_hits"] += 1
 
             acc["role_counts"][role_name] += 1
@@ -651,6 +673,7 @@ def load_proposed_model(
             tokenizer.encode_single(pair.get("base_text", pair.get("sentence_a", "")))
             tokenizer.encode_single(pair.get("variant_text", pair.get("sentence_b", "")))
 
+    fp_ids = extract_first_person_token_ids(tokenizer.token_to_id)
     if ckpt_path and Path(ckpt_path).exists():
         ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
         m_cfg = ckpt["config"]["model"]
@@ -670,8 +693,11 @@ def load_proposed_model(
             use_asymmetric_rope=bool(m_cfg.get("use_asymmetric_rope", True)),
             use_pointer_copy=bool(m_cfg.get("use_pointer_copy", True)),
             rope_mode=m_cfg.get("rope_mode"),
+            first_person_token_ids=fp_ids,
         ).to(device)
         model.load_state_dict(ckpt["model_state_dict"], strict=False)
+        if bool((model.first_person_ids < 0).all().item()):
+            model.set_first_person_token_ids(fp_ids)
     else:
         model = ProposedJapaneseLM(
             vocab_size=tokenizer.max_vocab_size,
@@ -679,6 +705,7 @@ def load_proposed_model(
             num_layers=2,
             num_heads=4,
             ffn_size=512,
+            first_person_token_ids=fp_ids,
         ).to(device)
 
     return model, tokenizer

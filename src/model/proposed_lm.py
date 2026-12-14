@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 import math
-from typing import Dict, Optional, Tuple
+from typing import Dict, Optional, Sequence, Tuple
 
 import torch
 import torch.nn as nn
@@ -13,6 +13,15 @@ from src.constants import BOS_ID, EOS_ID, FIELD_ID, GA_ID, IGNORE_INDEX, NI_ID, 
 from src.contracts import ModelInputBatch, ModelOutput
 from src.model.attention import JapanesePartitionedAttention, build_partitioned_masks
 from src.model.layers import CrossSubspaceInteractionGate, RMSNorm, SwiGLUFFN
+
+FIRST_PERSON_SURFACE_TOKENS: Tuple[str, ...] = ("私", "わたし", "僕", "俺")
+MAX_FIRST_PERSON_IDS: int = len(FIRST_PERSON_SURFACE_TOKENS)
+
+
+def extract_first_person_token_ids(token_to_id: Dict[str, int]) -> Tuple[int, ...]:
+    """Extract existing vocabulary IDs for Japanese first-person pronouns in priority order."""
+    ids = [int(token_to_id[surf]) for surf in FIRST_PERSON_SURFACE_TOKENS if surf in token_to_id]
+    return tuple(ids)
 
 
 @dataclass
@@ -38,6 +47,7 @@ class ProposedModelConfig:
     use_pointer_copy: bool = True
     rope_mode: Optional[str] = None
     gradient_checkpointing: bool = False
+    first_person_token_ids: Optional[Tuple[int, ...]] = None
 
 
 class ProposedJapaneseBlock(nn.Module):
@@ -136,6 +146,7 @@ class ProposedJapaneseLM(nn.Module):
         use_pointer_copy: bool = True,
         rope_mode: Optional[str] = None,
         gradient_checkpointing: bool = False,
+        first_person_token_ids: Optional[Sequence[int]] = None,
         config: Optional[ProposedModelConfig] = None,
     ) -> None:
         super().__init__()
@@ -155,6 +166,7 @@ class ProposedJapaneseLM(nn.Module):
             use_pointer_copy = config.use_pointer_copy
             rope_mode = config.rope_mode
             gradient_checkpointing = config.gradient_checkpointing
+            first_person_token_ids = config.first_person_token_ids
 
         self.vocab_size = vocab_size
         self.hidden_size = hidden_size
@@ -200,8 +212,16 @@ class ProposedJapaneseLM(nn.Module):
         self.arg_predictor = nn.Linear(self.d_social, vocab_size, bias=False)
         self.pointer_scale = nn.Parameter(torch.full((3,), 8.0))
         self.base_arg_gate = nn.Parameter(torch.full((3,), -1.0))
+        self.first_person_gate = nn.Linear(self.d_social, 1, bias=True)
+        self.first_person_scale = nn.Parameter(torch.tensor(1.5))
+        self.register_buffer(
+            "first_person_ids",
+            torch.full((MAX_FIRST_PERSON_IDS,), -1, dtype=torch.int64),
+        )
+        self.set_first_person_token_ids(first_person_token_ids)
         self.apply(self._init_weights)
         nn.init.normal_(self.arg_query_weight, mean=0.0, std=0.02)
+        nn.init.constant_(self.first_person_gate.bias, -1.0)
         for layer in self.layers:
             nn.init.zeros_(layer.interaction_gate.up_proj.weight)
         if not self.use_pointer_copy:
@@ -211,8 +231,19 @@ class ProposedJapaneseLM(nn.Module):
                 self.arg_predictor.weight,
                 self.pointer_scale,
                 self.base_arg_gate,
+                self.first_person_gate.weight,
+                self.first_person_gate.bias,
+                self.first_person_scale,
             ):
                 param.requires_grad_(False)
+
+    def set_first_person_token_ids(self, token_ids: Optional[Sequence[int]]) -> None:
+        """Register up to MAX_FIRST_PERSON_IDS vocabulary IDs for <GA> first-person fallback."""
+        self.first_person_ids.fill_(-1)
+        if not token_ids:
+            return
+        for idx, tid in enumerate(token_ids[:MAX_FIRST_PERSON_IDS]):
+            self.first_person_ids[idx] = int(tid)
 
     def _init_weights(self, module: nn.Module) -> None:
         if isinstance(module, nn.Linear):
@@ -383,5 +414,18 @@ class ProposedJapaneseLM(nn.Module):
 
         base_alpha = 0.10 * torch.sigmoid(self.base_arg_gate).view(1, 3, 1).float()
         eff_alpha = torch.where(has_valid_key, base_alpha, torch.ones_like(base_alpha))
-        arg_logits = (pointer_logits + eff_alpha * base_arg_logits.float()).to(logits.dtype)
+        arg_logits_f32 = pointer_logits + eff_alpha * base_arg_logits.float()
+
+        # <GA>-only (channel 0) first-person fallback gate ("私" / "わたし" / "僕" / "俺")
+        fp_gate_prob = torch.sigmoid(self.first_person_gate(h_field.float()))  # (N, 1)
+        fp_boost = self.first_person_scale.float() * fp_gate_prob  # (N, 1)
+        fp_valid = (self.first_person_ids >= 0) & (self.first_person_ids < self.vocab_size)
+        fp_weights = torch.tensor((1.0, 0.5, 0.5, 0.5), device=device, dtype=torch.float32)
+        fp_add = fp_boost * (fp_valid.float() * fp_weights).unsqueeze(0)  # (N, 4)
+        safe_fp_ids = self.first_person_ids.clamp(min=0, max=self.vocab_size - 1)
+        ga_logits = arg_logits_f32[:, 0, :].scatter_add(
+            1, safe_fp_ids.unsqueeze(0).expand(arg_positions.size(0), -1), fp_add
+        )
+        arg_logits_f32 = torch.cat([ga_logits.unsqueeze(1), arg_logits_f32[:, 1:, :]], dim=1)
+        arg_logits = arg_logits_f32.to(logits.dtype)
         return arg_logits, arg_positions

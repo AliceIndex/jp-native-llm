@@ -272,3 +272,60 @@ def test_eval_v2_compound_split_and_context_constrained_acc() -> None:
     assert res["wo_top1_acc"] == 0.0
     assert res["wo_top3_acc"] == 1.0
     assert res["context_constrained_top1_acc"] == 1.0
+
+
+def test_eval_v2_compound_span_matching_with_vocab_v2(capsys) -> None:
+    vocab_path = Path("data/vocab_v2.json")
+    if vocab_path.exists():
+        tok = ProposedIMETokenizer.load_vocab(str(vocab_path), freeze_vocab=True)
+    else:
+        tok = ProposedIMETokenizer(max_vocab_size=48000, split_mode="B", freeze_vocab=False)
+        tok.encode_single("私コーヒー豆企画書")
+        tok.freeze_vocab = True
+
+    arg_tasks, pairs, _ = load_benchmark_v2("data/eval_benchmark_ja_v2.json")
+    target_tasks = [t for t in arg_tasks if t["id"] in ("wo_01", "multi_04")]
+    assert len(target_tasks) == 2
+
+    vocab_size = tok.max_vocab_size
+    sho_id = tok.token_to_id["書"]
+    mame_id = tok.token_to_id["豆"]
+    watashi_id = tok.token_to_id["私"]
+
+    class DummySpanModel(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.hidden_size = 16
+            self.d_fact = 8
+            self.d_social = 4
+
+        def forward(self, batch):
+            bsz, seq_len = batch.input_ids.shape
+            logits = torch.zeros(bsz, seq_len, vocab_size)
+            hidden_states = torch.randn(bsz, seq_len, 16)
+            field_positions = (batch.input_ids == FIELD_ID).nonzero(as_tuple=False)
+            arg_logits = torch.zeros(field_positions.shape[0], 3, vocab_size)
+            ids_set = set(batch.input_ids[0].tolist())
+            if sho_id in ids_set:
+                # Predict trailing character '書' of ['企', '画', '書']
+                arg_logits[:, 1, sho_id] = 10.0
+            else:
+                # Predict '私' for <GA> and trailing subword '豆' for ['コーヒー', '豆']
+                arg_logits[:, 0, watashi_id] = 10.0
+                arg_logits[:, 1, mame_id] = 10.0
+            return ModelOutput(
+                logits=logits,
+                hidden_states=hidden_states,
+                arg_logits=arg_logits,
+                arg_positions=field_positions,
+            )
+
+    res = eval_proposed_v2(
+        DummySpanModel(), tok, target_tasks, pairs[:1], torch.device("cpu"), verbose=True
+    )
+    out_log = capsys.readouterr().out
+    assert res["wo_top1_acc"] == 1.0
+    assert res["ga_top1_acc"] == 1.0
+    assert res["exact_clause_frame_acc"] == 1.0
+    assert res["context_constrained_top1_acc"] == 1.0
+    assert "valid_ids=" in out_log

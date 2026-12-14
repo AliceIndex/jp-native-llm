@@ -32,7 +32,7 @@ from src.data.stream_loader import (
 )
 from src.loss.composite_loss import JapaneseCompositeLoss
 from src.model.baseline_lm import BaselineLlamaLM
-from src.model.proposed_lm import ProposedJapaneseLM
+from src.model.proposed_lm import ProposedJapaneseLM, extract_first_person_token_ids
 from src.tokenizer.ime_tokenizer import ProposedIMETokenizer
 
 
@@ -265,6 +265,7 @@ def train_model(
             use_pointer_copy=use_pointer_copy,
             rope_mode=model_cfg.get("rope_mode"),
             gradient_checkpointing=bool(model_cfg.get("gradient_checkpointing", False)),
+            first_person_token_ids=extract_first_person_token_ids(tokenizer.token_to_id),
         ).to(device)
         loss_cfg = cfg["loss"]
         criterion = JapaneseCompositeLoss(
